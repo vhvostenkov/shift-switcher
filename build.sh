@@ -19,5 +19,16 @@ fi
 mkdir -p "$app/Contents/Resources"
 cp Assets/license-public-keys.json "$app/Contents/Resources/license-public-keys.json"
 cp Assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$app"
+if [[ -n "${SHIFT_MAC_CODE_IDENTITY_SHA:-}" || -n "${SHIFT_MAC_CODE_KEYCHAIN:-}" ]]; then
+  if [[ ! "${SHIFT_MAC_CODE_IDENTITY_SHA:-}" =~ ^[[:xdigit:]]{40}$ || ! -f "${SHIFT_MAC_CODE_KEYCHAIN:-}" ]]; then
+    echo "Set a dedicated Shift Switcher signing certificate SHA-1 and keychain" >&2
+    exit 1
+  fi
+  bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+  codesign --force --sign "$SHIFT_MAC_CODE_IDENTITY_SHA" --keychain "$SHIFT_MAC_CODE_KEYCHAIN" \
+    --timestamp=none --requirements "=designated => identifier \"$bundle_id\" and certificate leaf = H\"$SHIFT_MAC_CODE_IDENTITY_SHA\"" "$app"
+else
+  codesign --force --sign - "$app"
+fi
+codesign --verify --deep --strict "$app"
 echo "Built: $PWD/$app"

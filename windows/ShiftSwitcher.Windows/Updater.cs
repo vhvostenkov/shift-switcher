@@ -7,7 +7,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto.Signers;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace ShiftSwitcher.Windows;
@@ -20,7 +19,10 @@ internal sealed class Updater : IDisposable
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(30) };
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 10000 };
     private DateTimeOffset nextCheck = DateTimeOffset.UtcNow.AddSeconds(30);
-    private (Release Release, byte[] Feed)? available;
+    private static readonly string Cache = Path.Combine(Path.GetDirectoryName(Settings.FilePath)!, "updates");
+    private static string PendingFeed => Path.Combine(Cache, "pending-feed.json");
+    private static string PendingArchive => Path.Combine(Cache, "pending.zip");
+    internal static bool HasPending => File.Exists(PendingFeed);
     private bool busy;
     private bool disposed;
     private readonly string? failedVersion;
@@ -28,6 +30,7 @@ internal sealed class Updater : IDisposable
     internal Action<string>? Status { get; init; }
     internal Action? ReadyToExit { get; init; }
     internal Func<bool>? CanRestart { get; init; }
+    internal Action<bool>? PendingChanged { get; init; }
 
     internal Updater(bool automatic, string? failedVersion)
     {
@@ -37,8 +40,6 @@ internal sealed class Updater : IDisposable
         {
             if (!Automatic || busy || disposed) return;
             if (DateTimeOffset.UtcNow >= nextCheck) await CheckAsync(false);
-            if (Automatic && available is { } release && release.Release.Version != failedVersion && CanRestart?.Invoke() == true && Idle())
-                await InstallAsync(release.Release, release.Feed, false);
         };
         timer.Start();
     }
@@ -89,91 +90,160 @@ internal sealed class Updater : IDisposable
             await DownloadAsync(new Uri(Feed), output, 8192);
             var feed = output.ToArray();
             var release = Parse(feed);
-            available = ParseVersion(release.Version)! > Current ? (release, feed) : null;
-            if (disposed) return;
-            if (available is null)
+            if (ParseVersion(release.Version)! <= Current)
             {
                 if (manual) Status?.Invoke("У вас актуальная версия Shift Switcher");
                 return;
             }
-            Status?.Invoke($"Доступно обновление {release.Version}");
+            if (!manual && release.Version == failedVersion) return;
+            if (disposed || (!manual && !Automatic)) return;
+            if (!await Task.Run(() => IsCached(feed, release)))
+            {
+                Directory.CreateDirectory(Cache);
+                var partial = Path.Combine(Cache, "pending-download.zip");
+                try
+                {
+                    var url = new Uri($"https://github.com/vhvostenkov/shift-switcher/releases/download/v{release.Version}/Shift-Switcher-Windows.zip");
+                    await using (var file = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+                        await DownloadAsync(url, file, release.Windows.Bytes);
+                    await Task.Run(() => VerifyArchiveFile(partial, release));
+                    if (disposed || (!manual && !Automatic)) return;
+                    File.Move(partial, PendingArchive, true);
+                    var stagedFeed = PendingFeed + ".tmp";
+                    await File.WriteAllBytesAsync(stagedFeed, feed);
+                    File.Move(stagedFeed, PendingFeed, true);
+                }
+                finally { TryDelete(partial); }
+            }
+            if (!disposed)
+            {
+                PendingChanged?.Invoke(true);
+                Status?.Invoke("Обновление готово. Перезапустите Shift Switcher из меню.");
+                if (manual) MessageBox.Show("Обновление готово. Выберите «Перезапустить и обновить» в меню значка.", "Shift Switcher");
+            }
         }
         catch (Exception error) when (UpdateFailure(error))
         {
-            available = null;
-            if (manual && !disposed) Status?.Invoke("Не удалось проверить обновления");
+            if (manual && !disposed) Status?.Invoke("Не удалось проверить или скачать обновление");
         }
         finally { busy = false; }
-
-        if (manual && !disposed && available is { } update &&
-            MessageBox.Show($"Установить Shift Switcher {update.Release.Version} и перезапустить приложение?", "Shift Switcher", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-            await InstallAsync(update.Release, update.Feed, true);
     }
 
-    private async Task InstallAsync(Release release, byte[] feed, bool manual)
+    private static bool IsCached(byte[] feed, Release release)
     {
-        if (busy || disposed) return;
+        try
+        {
+            if (!HasPending || !ReadFeed(PendingFeed).AsSpan().SequenceEqual(feed)) return false;
+            VerifyArchiveFile(PendingArchive, release);
+            return true;
+        }
+        catch (Exception error) when (UpdateFailure(error)) { return false; }
+    }
+
+    internal async Task RestartAsync()
+    {
+        if (busy || disposed || CanRestart?.Invoke() != true) return;
         busy = true;
+        try
+        {
+            if (await Task.Run(() => TryInstallCached(false))) ReadyToExit?.Invoke();
+            else Status?.Invoke("Не удалось подготовить обновление. Текущая версия продолжает работать.");
+        }
+        finally
+        {
+            if (!disposed) PendingChanged?.Invoke(HasPending);
+            busy = false;
+        }
+    }
+
+    internal static bool TryInstallAtStartup(string[] args)
+    {
+        if (!HasPending || args.Contains("--update-ready") || args.Contains("--update-failed") ||
+            !Settings.Load().AutomaticUpdates) return false;
+        return TryInstallCached(args.Contains("--background"));
+    }
+
+    private static bool TryInstallCached(bool background)
+    {
+        if (!HasPending) return false;
         string? staging = null;
         try
         {
+            var feed = ReadFeed(PendingFeed);
+            var release = Parse(feed);
+            if (ParseVersion(release.Version)! <= Current) return false;
             var target = Environment.ProcessPath ?? throw new IOException("Application path unavailable");
             if (!Path.GetFileName(target).Equals("ShiftSwitcher.exe", StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Unsupported installation path");
             staging = Path.Combine(Path.GetDirectoryName(target)!, ".shift-switcher-update-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(staging);
-            var archive = Path.Combine(staging, "update.zip");
-            var url = new Uri($"https://github.com/vhvostenkov/shift-switcher/releases/download/v{release.Version}/Shift-Switcher-Windows.zip");
-            await using (var file = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
-                await DownloadAsync(url, file, release.Windows.Bytes);
-            if (disposed || (!manual && !Automatic)) return;
-            await File.WriteAllBytesAsync(Path.Combine(staging, "signed-feed.json"), feed);
-            await Task.Run(() => File.Copy(target, Path.Combine(staging, "installer.exe")));
-            // Do not restart while the user has returned to the computer.
-            if (disposed || (!manual && (!Automatic || CanRestart?.Invoke() != true || !Idle())))
+            using (var archive = File.OpenRead(PendingArchive))
             {
-                nextCheck = DateTimeOffset.UtcNow.AddMinutes(10);
-                return;
+                if (archive.Length != release.Windows.Bytes) return false;
+                using var output = new FileStream(Path.Combine(staging, "update.zip"), FileMode.CreateNew);
+                archive.CopyTo(output);
             }
+            File.WriteAllBytes(Path.Combine(staging, "signed-feed.json"), feed);
+            File.Copy(target, Path.Combine(staging, "installer.exe"));
+
             using var parent = Process.GetCurrentProcess();
             var start = new ProcessStartInfo(Path.Combine(staging, "installer.exe")) { UseShellExecute = false, WorkingDirectory = staging };
             var token = Guid.NewGuid().ToString("N");
             using var started = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyEvent(token));
-            foreach (var argument in new[] { "--install-update", parent.Id.ToString(), parent.StartTime.ToUniversalTime().Ticks.ToString(), target, release.Version, token })
+            foreach (var argument in new[] { "--install-update", parent.Id.ToString(), parent.StartTime.ToUniversalTime().Ticks.ToString(),
+                         target, release.Version, token, background ? "background" : "show" })
                 start.ArgumentList.Add(argument);
             using var helper = Process.Start(start) ?? throw new IOException("Could not start installer");
-            if (!await Task.Run(() => started.WaitOne(20000))) throw new IOException("Installer did not start");
-            if (disposed || (!manual && (!Automatic || CanRestart?.Invoke() != true || !Idle())))
+            if (!started.WaitOne(20000))
             {
-                // The helper has finished verification and is waiting for this process to exit.
-                if (!helper.HasExited) helper.Kill();
-                await helper.WaitForExitAsync();
-                nextCheck = DateTimeOffset.UtcNow.AddMinutes(10);
-                return;
+                if (!helper.HasExited) { helper.Kill(); helper.WaitForExit(); }
+                return false;
             }
-            // The stage is kept until the helper confirms the new process has loaded.
-            staging = null;
-            ReadyToExit?.Invoke();
+            staging = null; // Installer owns the stage and backup.
+            return true;
         }
-        catch (Exception error) when (UpdateFailure(error))
-        {
-            if (manual && !disposed)
-                Status?.Invoke("Не удалось установить обновление. На сайте доступен ZIP для ручной замены.");
-        }
+        catch (Exception error) when (UpdateFailure(error)) { return false; }
         finally
         {
+            // A failed pending update must not block startup or replay on every restart.
+            TryDelete(PendingFeed);
+            TryDelete(PendingArchive);
             if (staging is not null) TryCleanup(staging);
-            available = null;
-            busy = false;
         }
+    }
+
+    private static byte[] ReadFeed(string path)
+    {
+        using var stream = File.OpenRead(path);
+        if (stream.Length is <= 0 or > 8192) throw new InvalidDataException("Update feed length");
+        var data = new byte[(int)stream.Length];
+        stream.ReadExactly(data);
+        return data;
+    }
+
+    private static void VerifyArchiveFile(string path, Release release)
+    {
+        using var file = File.OpenRead(path);
+        VerifyArchive(file, release);
+    }
+
+    private static void VerifyArchive(Stream file, Release release)
+    {
+        if (file.Length != release.Windows.Bytes || !Convert.ToHexString(SHA256.HashData(file)).Equals(release.Windows.Sha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Update archive hash");
+    }
+
+    private static void TryDelete(string file)
+    {
+        try { File.Delete(file); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) {}
     }
 
     private static void StageExecutable(string staging, Release release)
     {
         // Keep a read lock on the same ZIP from hashing through extraction.
         using var file = File.OpenRead(Path.Combine(staging, "update.zip"));
-        if (file.Length != release.Windows.Bytes || !Convert.ToHexString(SHA256.HashData(file)).Equals(release.Windows.Sha256, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("Update archive hash");
+        VerifyArchive(file, release);
         file.Position = 0;
         using var zip = new ZipArchive(file, ZipArchiveMode.Read);
         var entry = zip.Entries.SingleOrDefault(item => item.FullName == "ShiftSwitcher.exe");
@@ -189,7 +259,7 @@ internal sealed class Updater : IDisposable
         var staging = Path.GetDirectoryName(Environment.ProcessPath)!;
         try
         {
-            if (args.Length != 6 || !Guid.TryParseExact(args[5], "N", out _) || !int.TryParse(args[1], out var pid) || !long.TryParse(args[2], out var started) ||
+            if (args.Length is < 6 or > 7 || !Guid.TryParseExact(args[5], "N", out _) || !int.TryParse(args[1], out var pid) || !long.TryParse(args[2], out var started) ||
                 ParseVersion(args[4]) is not { } version || version <= Current) return 1;
             var target = Path.GetFullPath(args[3]);
             if (!Path.GetFileName(target).Equals("ShiftSwitcher.exe", StringComparison.OrdinalIgnoreCase) ||
@@ -201,8 +271,7 @@ internal sealed class Updater : IDisposable
             if (parent.StartTime.ToUniversalTime().Ticks != started ||
                 !string.Equals(parent.MainModule?.FileName, target, StringComparison.OrdinalIgnoreCase)) return 1;
             var feed = Path.Combine(staging, "signed-feed.json");
-            if (new FileInfo(feed).Length > 8192) return 1;
-            var release = Parse(File.ReadAllBytes(feed));
+            var release = Parse(ReadFeed(feed));
             if (release.Version != args[4]) return 1;
             StageExecutable(staging, release);
             using (var handshake = EventWaitHandle.OpenExisting(ReadyEvent(args[5]))) handshake.Set();
@@ -211,11 +280,12 @@ internal sealed class Updater : IDisposable
             var backup = Path.Combine(staging, "previous.exe");
             var receipt = Guid.NewGuid().ToString("N");
             using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyEvent(receipt));
+            var background = args.Length == 6 || args[6] != "show";
             try { File.Replace(candidate, target, backup); }
-            catch { using var unchanged = Launch(target, "--update-failed", release.Version); throw; }
+            catch { using var unchanged = Launch(target, background, "--update-failed", release.Version); throw; }
             try
             {
-                using var updated = Launch(target, "--update-ready", receipt, Path.GetFileName(staging));
+                using var updated = Launch(target, background, "--update-ready", receipt, Path.GetFileName(staging));
                 for (var attempt = 0; attempt < 150; attempt++)
                 {
                     if (ready.WaitOne(100))
@@ -231,16 +301,16 @@ internal sealed class Updater : IDisposable
             }
             catch (Exception error) when (UpdateFailure(error)) {}
             File.Replace(backup, target, null);
-            using var restored = Launch(target, "--update-failed", release.Version);
+            using var restored = Launch(target, background, "--update-failed", release.Version);
             return 1;
         }
         catch (Exception error) when (UpdateFailure(error)) { return 1; }
     }
 
-    private static Process Launch(string target, params string[] args)
+    private static Process Launch(string target, bool background, params string[] args)
     {
         var start = new ProcessStartInfo(target) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(target)! };
-        start.ArgumentList.Add("--background");
+        if (background) start.ArgumentList.Add("--background");
         foreach (var argument in args) start.ArgumentList.Add(argument);
         return Process.Start(start) ?? throw new IOException("Could not start Shift Switcher");
     }
@@ -291,17 +361,6 @@ internal sealed class Updater : IDisposable
     {
         try { Directory.Delete(staging, true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) {}
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct LastInput { public uint Size; public uint Tick; }
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetLastInputInfo(ref LastInput input);
-    private static bool Idle()
-    {
-        var input = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
-        return GetLastInputInfo(ref input) && unchecked((uint)Environment.TickCount - input.Tick) >= 180000;
     }
 
     public void Dispose()
