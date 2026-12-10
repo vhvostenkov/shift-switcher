@@ -8,7 +8,7 @@ private struct SignedUpdate: Decodable {
 }
 
 struct UpdateRelease: Decodable {
-    static let feed = URL(string: "https://vhvost.com/shift-switcher/downloads/update.json")!
+    static let feed = URL(string: "https://vhvost.com/shift-switcher/downloads/restart-update.json")!
     static let bundleID = "local.viktor.ShiftSwitcher"
     private static let publicKey = "KWJ0pQmLV+QyNTbiGsi/mU4MGt/ungVsYNfegu4Zzpc="
 

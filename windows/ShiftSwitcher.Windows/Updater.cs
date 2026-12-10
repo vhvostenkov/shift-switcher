@@ -13,7 +13,7 @@ namespace ShiftSwitcher.Windows;
 
 internal sealed class Updater : IDisposable
 {
-    private const string Feed = "https://vhvost.com/shift-switcher/downloads/update.json";
+    private const string Feed = "https://vhvost.com/shift-switcher/downloads/restart-update.json";
     private const string PublicKey = "KWJ0pQmLV+QyNTbiGsi/mU4MGt/ungVsYNfegu4Zzpc=";
     private static readonly Version Current = typeof(Updater).Assembly.GetName().Version ?? new(0, 0);
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(30) };
