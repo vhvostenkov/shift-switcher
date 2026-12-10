@@ -8,7 +8,7 @@ private struct SignedUpdate: Decodable {
 }
 
 struct UpdateRelease: Decodable {
-    static let feed = URL(string: "https://vhvost.com/shift-switcher/downloads/restart-update.json")!
+    static let feed = URL(string: "https://vhvost.com/shift-switcher/downloads/restart-update-mac.json")!
     static let bundleID = "local.viktor.ShiftSwitcher"
     private static let publicKey = "KWJ0pQmLV+QyNTbiGsi/mU4MGt/ungVsYNfegu4Zzpc="
 
@@ -20,7 +20,6 @@ struct UpdateRelease: Decodable {
     let schema: Int
     let version: String
     let mac: Package
-    let windows: Package
 
     static func parse(_ data: Data, trustedKey: String? = nil) throws -> Self {
         guard data.count <= 8192 else { throw UpdateError.invalid }
