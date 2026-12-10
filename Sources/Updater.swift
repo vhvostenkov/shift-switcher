@@ -8,7 +8,7 @@ private struct SignedUpdate: Decodable {
 }
 
 struct UpdateRelease: Decodable {
-    static let feed = URL(string: "https://vhvost.com/shift-switcher/downloads/update.json")!
+    static let feed = URL(string: "https://vhvost.com/shift-switcher/downloads/restart-update.json")!
     static let bundleID = "local.viktor.ShiftSwitcher"
     private static let publicKey = "KWJ0pQmLV+QyNTbiGsi/mU4MGt/ungVsYNfegu4Zzpc="
 
@@ -25,7 +25,8 @@ struct UpdateRelease: Decodable {
     static func parse(_ data: Data, trustedKey: String? = nil) throws -> Self {
         guard data.count <= 8192 else { throw UpdateError.invalid }
         let envelope = try JSONDecoder().decode(SignedUpdate.self, from: data)
-        let key = try Curve25519.Signing.PublicKey(rawRepresentation: Data(base64Encoded: trustedKey ?? publicKey)!)
+        guard let rawKey = Data(base64Encoded: trustedKey ?? publicKey) else { throw UpdateError.invalid }
+        let key = try Curve25519.Signing.PublicKey(rawRepresentation: rawKey)
         guard key.isValidSignature(envelope.signature, for: envelope.payload) else { throw UpdateError.invalid }
         let release = try JSONDecoder().decode(Self.self, from: envelope.payload)
         guard release.schema == 1, components(release.version) != nil,
@@ -55,22 +56,44 @@ struct UpdateRelease: Decodable {
 
 enum UpdateError: Error { case invalid, commandFailed }
 
+// Save feed and ZIP together, so a quit during download cannot leave an installable partial package.
+private struct PendingMacUpdate: Codable {
+    let feed: Data
+    let archive: Data
+
+    func verifiedRelease() throws -> UpdateRelease {
+        let release = try UpdateRelease.parse(feed)
+        guard archive.count == release.mac.bytes,
+              SHA256.hash(data: archive).map({ String(format: "%02x", $0) }).joined() == release.mac.sha256 else {
+            throw UpdateError.invalid
+        }
+        return release
+    }
+}
+
 @MainActor
 final class MacUpdater {
     private var busy = false
-    private var downloaded: (version: String, archive: Data)?
-    private var lastOffered: String?
     private var schedule: Timer?
     private let defaults = UserDefaults.standard
     private let autoKey = "checkForUpdatesAutomatically"
+    private var pendingURL: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(UpdateRelease.bundleID, isDirectory: true)
+            .appendingPathComponent("pending-update.plist")
+    }
+    private var installed: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
 
     var automatic: Bool { defaults.object(forKey: autoKey) as? Bool ?? true }
+    var hasPending: Bool { FileManager.default.fileExists(atPath: pendingURL.path) }
+    var onAvailable: ((Bool) -> Void)?
 
     func start() {
         guard Bundle.main.bundleIdentifier == UpdateRelease.bundleID else { return }
-        Task {
+        if hasPending { onAvailable?(true) }
+        Task { [weak self] in
             try? await Task.sleep(for: .seconds(30))
-            if automatic { check(manual: false) }
+            if let self, self.automatic { self.check(manual: false) }
         }
         schedule = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { _ in
             Task { @MainActor [weak self] in
@@ -92,48 +115,64 @@ final class MacUpdater {
             do {
                 let feed = try await Self.fetch(UpdateRelease.feed, limit: 8192)
                 let release = try UpdateRelease.parse(feed)
-                let installed = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
                 guard release.newer(than: installed) else {
                     if manual { message("У вас актуальная версия Shift Switcher.") }
                     return
                 }
-                if manual { offer(release, feed: feed) }
-                else if lastOffered != release.version {
-                    downloaded = (release.version, try await Self.verifiedArchive(release))
-                    guard automatic else { return }
-                    lastOffered = release.version
-                    onAvailable?(release.version)
+                let cached = try? pending()
+                if cached?.feed != feed || (try? cached?.verifiedRelease()) == nil {
+                    let archive = try await Self.verifiedArchive(release)
+                    guard manual || automatic else { return }
+                    let encoder = PropertyListEncoder()
+                    encoder.outputFormat = .binary
+                    let data = try encoder.encode(PendingMacUpdate(feed: feed, archive: archive))
+                    try FileManager.default.createDirectory(at: pendingURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    try data.write(to: pendingURL, options: .atomic)
                 }
+                onAvailable?(true)
+                if manual { message("Обновление готово. Перезапустите Shift Switcher из меню.") }
             } catch {
-                if manual { message("Не удалось проверить обновления. Попробуйте позже.") }
+                if manual { message("Не удалось проверить или скачать обновление. Попробуйте позже.") }
             }
         }
     }
 
-    var onAvailable: ((String) -> Void)?
-
-    private func offer(_ release: UpdateRelease, feed: Data) {
-        let alert = NSAlert()
-        alert.messageText = "Доступен Shift Switcher \(release.version)"
-        alert.informativeText = "Обновление заменит приложение на месте и перезапустит его. Настройки и Pro сохранятся. После обновления macOS может попросить заново разрешить доступ к клавиатуре."
-        alert.addButton(withTitle: "Обновить и перезапустить")
-        alert.addButton(withTitle: "Позже")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+    func restartWithUpdate() {
+        guard !busy else { return }
+        busy = true
         Task {
-            busy = true
             defer { busy = false }
-            do { try await install(release, feed: feed) }
-            catch {
-                let fallback = NSAlert()
-                fallback.messageText = "Не удалось установить обновление"
-                fallback.informativeText = "Текущая версия остаётся доступной. Можно скачать новую сборку и заменить приложение вручную."
-                fallback.addButton(withTitle: "Открыть страницу загрузки")
-                fallback.addButton(withTitle: "Закрыть")
-                if fallback.runModal() == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(URL(string: "https://vhvost.com/shift-switcher/#download")!)
-                }
+            if !(await installSavedUpdate(background: false)) {
+                message("Не удалось подготовить обновление. Текущая версия продолжает работать.")
             }
+        }
+    }
+
+    private func pending() throws -> PendingMacUpdate {
+        let handle = try FileHandle(forReadingFrom: pendingURL)
+        defer { try? handle.close() }
+        let limit = 34 * 1024 * 1024
+        guard let data = try handle.read(upToCount: limit), !data.isEmpty, data.count < limit else { throw UpdateError.invalid }
+        return try PropertyListDecoder().decode(PendingMacUpdate.self, from: data)
+    }
+
+    // Only the owner's restart command and startup call this method.
+    func installSavedUpdate(background: Bool) async -> Bool {
+        guard Bundle.main.bundleIdentifier == UpdateRelease.bundleID, hasPending else { return false }
+        do {
+            let update = try pending()
+            let release = try update.verifiedRelease()
+            guard release.newer(than: installed) else { throw UpdateError.invalid }
+            try await handOff(release, update: update, background: background)
+            // Consume only after the installer has verified the bundle and taken responsibility.
+            try? FileManager.default.removeItem(at: pendingURL)
+            NSApp.terminate(nil)
+            return true
+        } catch {
+            // A bad or failed pending update must not prevent a normal startup.
+            try? FileManager.default.removeItem(at: pendingURL)
+            onAvailable?(false)
+            return false
         }
     }
 
@@ -166,17 +205,9 @@ final class MacUpdater {
         return bytes
     }
 
-    private func install(_ release: UpdateRelease, feed: Data) async throws {
-        // Keep the installation location and the registered login item path.
+    private func handOff(_ release: UpdateRelease, update: PendingMacUpdate, background: Bool) async throws {
         let target = Bundle.main.bundleURL.resolvingSymlinksInPath()
         guard let executable = Bundle.main.executableURL else { throw UpdateError.invalid }
-        let bytes: Data
-        if let downloaded, downloaded.version == release.version,
-           SHA256.hash(data: downloaded.archive).map({ String(format: "%02x", $0) }).joined() == release.mac.sha256 {
-            bytes = downloaded.archive
-        } else {
-            bytes = try await Self.verifiedArchive(release)
-        }
         let loginEnabled = SMAppService.mainApp.status == .enabled
         let parent = String(getpid())
         try await Task.detached {
@@ -185,13 +216,13 @@ final class MacUpdater {
             try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             do {
                 let archive = staging.appendingPathComponent("update.zip")
-                try bytes.write(to: archive)
-                try feed.write(to: staging.appendingPathComponent("signed-feed.json"))
+                try update.archive.write(to: archive)
+                try update.feed.write(to: staging.appendingPathComponent("signed-feed.json"))
                 let helper = staging.appendingPathComponent("installer")
                 try files.copyItem(at: executable, to: helper)
                 let process = Process()
                 process.executableURL = helper
-                process.arguments = ["--install-update", parent, target.path, release.version, loginEnabled ? "login" : "manual"]
+                process.arguments = ["--install-update", parent, target.path, release.version, loginEnabled ? "login" : "manual", background ? "background" : "show"]
                 process.currentDirectoryURL = staging
                 try process.run()
                 let started = staging.appendingPathComponent("started")
@@ -207,7 +238,6 @@ final class MacUpdater {
                 throw error
             }
         }.value
-        NSApp.terminate(nil)
     }
 }
 
@@ -229,7 +259,7 @@ private func validateUpdatedBundle(_ candidate: URL, version: String, bundleID: 
 
 // Only invoked by the old app from a private staging directory on the same volume.
 func applyMacUpdate(_ arguments: [String], bundleID: String = UpdateRelease.bundleID, trustedKey: String? = nil) throws {
-    guard arguments.count == 6, let oldPID = pid_t(arguments[2]), oldPID > 1 else { throw UpdateError.invalid }
+    guard (6...7).contains(arguments.count), let oldPID = pid_t(arguments[2]), oldPID > 1 else { throw UpdateError.invalid }
     let files = FileManager.default
     let staging = URL(fileURLWithPath: arguments[0]).deletingLastPathComponent().resolvingSymlinksInPath()
     let target = URL(fileURLWithPath: arguments[3]).resolvingSymlinksInPath()
@@ -262,12 +292,13 @@ func applyMacUpdate(_ arguments: [String], bundleID: String = UpdateRelease.bund
     // APFS can exchange two directories atomically. The previous app remains in staging.
     func exchange() -> Bool { renameatx_np(AT_FDCWD, target.path, AT_FDCWD, candidate.path, UInt32(RENAME_SWAP)) == 0 }
     guard exchange() else {
-        try? runUpdateCommand("/usr/bin/open", ["-g", "-a", target.path, "--args", "--background"])
+        try? runUpdateCommand("/usr/bin/open", ["-g", "-a", target.path, "--args", "--background", "--skip-staged-update"])
         throw UpdateError.commandFailed
     }
     let ready = staging.appendingPathComponent("ready")
+    let launchMode = arguments.last == "show" ? [] : ["--background"]
     do {
-        try runUpdateCommand("/usr/bin/open", ["-g", "-n", "-a", target.path, "--args", "--background", "--updated-from", staging.path, arguments[5]])
+        try runUpdateCommand("/usr/bin/open", ["-g", "-n", "-a", target.path, "--args"] + launchMode + ["--updated-from", staging.path, arguments[5]])
         for _ in 0..<100 where !files.fileExists(atPath: ready.path) { Thread.sleep(forTimeInterval: 0.1) }
         if files.fileExists(atPath: ready.path) {
             try? files.removeItem(at: staging)
@@ -278,7 +309,7 @@ func applyMacUpdate(_ arguments: [String], bundleID: String = UpdateRelease.bund
             .contains(where: { $0.bundleURL?.resolvingSymlinksInPath().path == target.path }) { return }
     } catch {}
     guard exchange() else { throw UpdateError.commandFailed }
-    try runUpdateCommand("/usr/bin/open", ["-g", "-a", target.path, "--args", "--background"])
+    try runUpdateCommand("/usr/bin/open", ["-g", "-a", target.path, "--args", "--background", "--skip-staged-update"])
 }
 
 func finishMacUpdate(_ arguments: [String], bundleID: String = UpdateRelease.bundleID) {

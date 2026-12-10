@@ -29,6 +29,7 @@ internal static class Program
                 MessageBox.Show("Shift Switcher уже работает. Откройте его значок в трее.");
             return;
         }
+        if (Updater.TryInstallAtStartup(args)) return;
         ApplicationConfiguration.Initialize();
         var failedUpdate = Array.IndexOf(args, "--update-failed");
         var failedVersion = failedUpdate >= 0 && args.Length > failedUpdate + 1 ? args[failedUpdate + 1] : null;
@@ -121,13 +122,17 @@ internal sealed class SwitcherContext : ApplicationContext
         autoMenu.Click += (_, _) => SetAutomatic(autoMenu.Checked);
         pauseMenu.Click += (_, _) => { engine.Pause(); UpdateIndicator(); };
         menu.Items.Add(autoMenu); menu.Items.Add(pauseMenu); menu.Items.Add(new ToolStripSeparator());
+        var restartUpdate = new ToolStripMenuItem("Перезапустить и обновить") { Visible = Updater.HasPending };
         updater = new Updater(settings.AutomaticUpdates, failedVersion)
         {
             Status = text => { status.Text = text; },
-            CanRestart = () => !window.Visible && !license.Busy,
-            ReadyToExit = ExitThread
+            CanRestart = () => !license.Busy,
+            ReadyToExit = ExitThread,
+            PendingChanged = value => restartUpdate.Visible = value
         };
         menu.Items.Add("Проверить обновления…", null, async (_, _) => await updater.CheckAsync(true));
+        restartUpdate.Click += async (_, _) => await updater.RestartAsync();
+        menu.Items.Add(restartUpdate);
         var automaticUpdates = new ToolStripMenuItem("Автоматические обновления") { Checked = settings.AutomaticUpdates, CheckOnClick = true };
         automaticUpdates.Click += (_, _) =>
         {
@@ -154,7 +159,7 @@ internal sealed class SwitcherContext : ApplicationContext
         var executable = Environment.ProcessPath;
         startup.Enabled = executable is not null && Path.GetFileNameWithoutExtension(executable).Equals("ShiftSwitcher", StringComparison.OrdinalIgnoreCase);
         using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-            startup.Checked = run?.GetValue("VHVost.ShiftSwitcher") as string == $"\"{executable}\" --background";
+            startup.Checked = string.Equals(run?.GetValue("VHVost.ShiftSwitcher") as string, $"\"{executable}\" --background", StringComparison.OrdinalIgnoreCase);
         startup.CheckedChanged += (_, _) =>
         {
             try
@@ -191,6 +196,7 @@ internal sealed class SwitcherContext : ApplicationContext
             if (!exiting) UpdateIndicator();
         };
         view.ReleaseLicense.Click += async (_, _) => { await license.ReleaseAsync(); if (!exiting) UpdateIndicator(); };
+        view.AccountLicense.Click += (_, _) => Process.Start(new ProcessStartInfo("https://vhvost.com/shift-switcher/benefits.html") { UseShellExecute = true });
         view.BuyLicense.Click += (_, _) => Process.Start(new ProcessStartInfo("https://vhvost.com/pay/?product=shift-switcher-pro-v1") { UseShellExecute = true });
         form.FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; form.Hide(); } };
         return form;

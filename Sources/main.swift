@@ -64,13 +64,28 @@ final class App: NSObject, NSApplicationDelegate {
     var tapRestartCount = 0
     private var automaticUndoPrefix: Field?
     @MainActor private lazy var updater = MacUpdater()
-    private var checkUpdateItem: NSMenuItem!
+    private var restartUpdateItem: NSMenuItem!
     private var automaticUpdateItem: NSMenuItem!
+    private var startupComplete = false
     private var keyboardConflict = false
     private let diagnostics = ProcessInfo.processInfo.environment["SHIFT_SWITCHER_DIAGNOSTICS"] == "1"
     let excluded = Set(["com.apple.Terminal", "com.googlecode.iterm2", "com.microsoft.VSCode", "dev.zed.Zed", "com.jetbrains.intellij", "com.jetbrains.pycharm", "com.apple.dt.Xcode", "com.agilebits.onepassword7", "com.1password.1password", "com.apple.Passwords"])
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    @MainActor func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        let unattendedTest = args.contains("--native-acceptance") || args.contains { $0.hasPrefix("--compatibility-acceptance=") }
+        if !unattendedTest, !args.contains("--updated-from"), !args.contains("--skip-staged-update"),
+           Bundle.main.bundleIdentifier == UpdateRelease.bundleID, updater.automatic, updater.hasPending {
+            let background = args.contains("--background") ||
+                NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem))?.booleanValue == true
+            Task { @MainActor in
+                if !(await updater.installSavedUpdate(background: background)) { finishStartup() }
+            }
+        } else { finishStartup() }
+    }
+
+    @MainActor private func finishStartup() {
+        startupComplete = true
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(updateIndicator), name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil)
         updateIndicator()
@@ -89,12 +104,12 @@ final class App: NSObject, NSApplicationDelegate {
         _ = item("Подключить клавиатуру повторно", #selector(connect), menu)
         _ = item("Как пользоваться…", #selector(help), menu)
         if Bundle.main.bundleIdentifier == UpdateRelease.bundleID {
-            checkUpdateItem = item("Проверить обновления…", #selector(checkUpdates), menu)
+            _ = item("Проверить обновления…", #selector(checkUpdates), menu)
+            restartUpdateItem = item("Перезапустить и обновить", #selector(restartForUpdate), menu)
+            restartUpdateItem.isHidden = true
             automaticUpdateItem = item("Автоматически проверять обновления", #selector(toggleUpdateChecks), menu)
             automaticUpdateItem.state = updater.automatic ? .on : .off
-            updater.onAvailable = { [weak self] version in
-                self?.checkUpdateItem.title = "Доступно обновление \(version)…"
-            }
+            updater.onAvailable = { [weak self] ready in self?.restartUpdateItem.isHidden = !ready }
             updater.start()
         }
         menu.addItem(.separator())
@@ -144,7 +159,10 @@ final class App: NSObject, NSApplicationDelegate {
         settingsWindow?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showSettings(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if startupComplete { showSettings() }
+        return true
+    }
     func item(_ title: String, _ action: Selector, _ menu: NSMenu) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self; menu.addItem(item); return item
@@ -530,6 +548,7 @@ final class App: NSObject, NSApplicationDelegate {
         alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nАвтоматика проверяет до 12 завершённых слов текущей строки по пробелу и после короткой паузы. Соседние слова помогают различить одиночные буквы RU/EN; правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». После выдачи доступа перезапустите приложение.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
         alert.runModal()
     }
+    @MainActor @objc func restartForUpdate() { updater.restartWithUpdate() }
     @MainActor @objc func checkUpdates() { updater.check(manual: true) }
     @MainActor @objc func toggleUpdateChecks() {
         updater.toggleAutomatic()
