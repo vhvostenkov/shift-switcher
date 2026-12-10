@@ -325,6 +325,10 @@ private struct RulesView: View {
                 Text(model.licenseStatus).font(.system(size: 20, weight: .semibold))
                 Text("Пробный Pro — 14 дней. После него двойной Shift и ручная отмена остаются бесплатными. Лицензия Pro 1.x — 499 ₽ на два компьютера.").font(.system(size: 12)).foregroundColor(.secondary)
                 Text("Сборка без нотариализации Apple. До покупки проверьте установку и работу на своём Mac. Купленная лицензия проверяется онлайн не реже одного раза в 30 дней.").font(.system(size: 12)).foregroundColor(.secondary)
+                if model.app?.license.environment == "LIVE" {
+                    Link("Войти и получить Pro", destination: URL(string: "https://vhvost.com/shift-switcher/benefits.html")!)
+                    Text("Войдите в свой Winston или Radar, скачайте файл и откройте его здесь. После переустановки войдите в тот же аккаунт.").font(.system(size: 11)).foregroundColor(.secondary)
+                }
                 SecureField("Ключ лицензии", text: $licenseKey).textFieldStyle(.roundedBorder)
                 HStack {
                     Button(activating ? "Проверка…" : "Активировать") {
@@ -336,6 +340,12 @@ private struct RulesView: View {
                     Button("Перейти на сайт") { model.app?.license.buy() }
                 }
                 Button("Освободить этот Mac") { model.app?.license.release { model.refresh() } }
+                if let code = model.app?.license.device, !code.isEmpty {
+                    Button("Скопировать код установки для поддержки") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                    }.font(.system(size: 11))
+                }
                 if !model.licenseMessage.isEmpty { Text(model.licenseMessage).font(.system(size: 12)).foregroundColor(accent) }
                 Text("Лицензия хранится в закрытой папке вашего пользователя на этом Mac. При активации отправляются ключ и хеш случайного ID установки; набираемый текст не передаётся.").font(.system(size: 11)).foregroundColor(.secondary)
             }

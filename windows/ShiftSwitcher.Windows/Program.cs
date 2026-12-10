@@ -196,6 +196,7 @@ internal sealed class SwitcherContext : ApplicationContext
             if (!exiting) UpdateIndicator();
         };
         view.ReleaseLicense.Click += async (_, _) => { await license.ReleaseAsync(); if (!exiting) UpdateIndicator(); };
+        view.AccountLicense.Click += (_, _) => Process.Start(new ProcessStartInfo("https://vhvost.com/shift-switcher/benefits.html") { UseShellExecute = true });
         view.BuyLicense.Click += (_, _) => Process.Start(new ProcessStartInfo("https://vhvost.com/pay/?product=shift-switcher-pro-v1") { UseShellExecute = true });
         form.FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; form.Hide(); } };
         return form;

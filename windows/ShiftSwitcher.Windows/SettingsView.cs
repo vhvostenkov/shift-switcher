@@ -96,6 +96,7 @@ internal sealed class SettingsView
     internal TextBox DeviceId { get; } = new() { Dock = DockStyle.Fill, ReadOnly = true, AccessibleName = "Идентификатор установки", Font = new Font("Consolas", 9), BorderStyle = BorderStyle.None, BackColor = Palette.Surface };
     internal Button ActivateLicense { get; } = new SoftButton("Активировать", true);
     internal Button ImportLicense { get; } = new SoftButton("Открыть файл лицензии") { Width = 210 };
+    internal Button AccountLicense { get; } = new SoftButton("Войти и получить Pro", true) { Width = 205, Dock = DockStyle.Left };
     internal Button BuyLicense { get; } = new SoftButton("Купить Pro", true);
     internal Button ReleaseLicense { get; } = new SoftButton("Освободить этот ПК") { Width = 186 };
     private readonly Label licenseStatus = Text("Проверяем лицензию…", 14, true);
@@ -187,10 +188,13 @@ internal sealed class SettingsView
         preview.Controls.Add(previewInfo); Add(about, preview);
 
         var licensing = Page("Ваш Pro. На ваших условиях.", "Одна лицензия для двух компьютеров. Без подписки.");
-        var entitlement = new Card { Height = 146 };
+        var entitlement = new Card { Height = 185 };
         var entitlementRows = Grid(1); entitlementRows.Dock = DockStyle.Fill;
-        entitlementRows.RowStyles.Add(new(SizeType.Absolute, 34)); entitlementRows.RowStyles.Add(new(SizeType.Percent, 100));
-        entitlementRows.Controls.Add(licenseStatus); entitlementRows.Controls.Add(licenseDetail); entitlement.Controls.Add(entitlementRows); Add(licensing, entitlement);
+        entitlementRows.RowStyles.Add(new(SizeType.Absolute, 34));
+        entitlementRows.RowStyles.Add(new(SizeType.Percent, 100));
+        entitlementRows.RowStyles.Add(new(SizeType.Absolute, 38));
+        entitlementRows.Controls.Add(licenseStatus); entitlementRows.Controls.Add(licenseDetail);
+        entitlementRows.Controls.Add(AccountLicense); entitlement.Controls.Add(entitlementRows); Add(licensing, entitlement);
         var activation = new Card { Height = 228 };
         var activationRows = Grid(1); activationRows.Dock = DockStyle.Fill;
         activationRows.RowStyles.Add(new(SizeType.Absolute, 28)); activationRows.RowStyles.Add(new(SizeType.Absolute, 36));
@@ -238,6 +242,7 @@ internal sealed class SettingsView
     }
     internal void SetLicense(string status, string message, bool pro, bool ready, bool busy, bool hasData, string device, string environment)
     {
+        AccountLicense.Visible = environment == "LIVE";
         licenseStatus.Text = status; licenseStatus.ForeColor = pro ? Palette.Green : Palette.Ink;
         licenseDetail.Text = environment == "DEMO" ? "Тестовая сборка. Покупки недоступны; нужны DEMO-ключи. Ручное исправление и отмена работают в Free."
             : "Ручное исправление и отмена доступны бесплатно. Pro включает автоматику. Для платной лицензии нужна проверка онлайн раз в 30 дней.";
