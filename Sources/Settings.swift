@@ -9,6 +9,7 @@ final class SettingsModel: ObservableObject {
     @Published var paused = false
     @Published var accessibility = false
     @Published var monitoring = false
+    @Published var monitorActive = false
     @Published var appModes: [String: AppCorrectionMode] = [:]
     @Published var ignoredWords: [String] = []
     @Published var knownWords: [String: String] = [:]
@@ -31,6 +32,7 @@ final class SettingsModel: ObservableObject {
         guard let app = app else { return }
         automatic = app.autoEnabled; paused = app.paused
         accessibility = AXIsProcessTrusted(); monitoring = CGPreflightListenEventAccess()
+        monitorActive = app.monitorActive
         appModes = app.preferences.appModes; ignoredWords = app.preferences.ignoredWords; knownWords = app.preferences.knownWords
         launchAtLogin = SMAppService.mainApp.status == .enabled
         loginNeedsApproval = SMAppService.mainApp.status == .requiresApproval
@@ -48,12 +50,8 @@ final class SettingsModel: ObservableObject {
         app?.autoGeneration += 1
         refresh()
     }
-    func addWord(_ word: String) -> Bool {
-        let result = app?.preferences.addIgnoredWord(word) ?? false
-        refresh(); return result
-    }
-    func addKnownWord(_ word: String) -> Bool {
-        let result = app?.preferences.addKnownWord(word) ?? false
+    func addWords(_ input: String, known: Bool) -> Bool {
+        let result = app?.preferences.addWordList(input, known: known) ?? false
         refresh(); return result
     }
     func removeKnownWord(_ word: String) { app?.preferences.removeKnownWord(word); refresh() }
@@ -95,7 +93,12 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @State private var converted = false
     @State private var showRules = false
-    var ready: Bool { model.accessibility && model.monitoring }
+    var ready: Bool { model.accessibility && model.monitoring && model.monitorActive }
+    var statusText: String {
+        if model.paused { return "Пауза" }
+        if !model.accessibility || !model.monitoring { return "Нужен доступ" }
+        return model.monitorActive ? "Готов к работе" : "Подключаю клавиатуру…"
+    }
     var body: some View {
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
@@ -130,7 +133,7 @@ struct SettingsView: View {
                     Spacer()
                     HStack(spacing: 6) {
                         Circle().fill(ready && !model.paused ? Color.green : Color.orange).frame(width: 6, height: 6)
-                        Text(model.paused ? "Пауза" : ready ? "Готов к работе" : "Нужен доступ").font(.system(size: 10, weight: .medium))
+                        Text(statusText).font(.system(size: 10, weight: .medium))
                     }.padding(.horizontal, 10).padding(.vertical, 7).background(Color.white.opacity(0.05)).cornerRadius(20)
                 }
                 VStack(alignment: .leading, spacing: 20) {
@@ -157,7 +160,7 @@ struct SettingsView: View {
                     .background(LinearGradient(colors: [accent.opacity(0.13), Color.white.opacity(0.025)], startPoint: .topLeading, endPoint: .bottomTrailing))
                     .cornerRadius(17).overlay(RoundedRectangle(cornerRadius: 17).stroke(accent.opacity(0.15), lineWidth: 1))
                 VStack(spacing: 0) {
-                    setting("Автоисправление", subtitle: "RU ↔ EN по контексту последних слов. Проверка после пробела и короткой паузы.", icon: "sparkles", value: Binding(get: { model.automatic }, set: model.setAutomatic))
+                    setting("Автоисправление", subtitle: "RU ↔ EN после пробела. Проверка до пробела настраивается в «Личные правила → Поведение».", icon: "sparkles", value: Binding(get: { model.automatic }, set: model.setAutomatic))
                     Divider().padding(.leading, 54)
                     setting("Поставить на паузу", subtitle: "Временно отключить исправление и горячие клавиши.", icon: "pause.circle", value: Binding(get: { model.paused }, set: model.setPaused))
                 }.background(Color.white.opacity(0.035)).cornerRadius(14)
@@ -229,6 +232,7 @@ private struct RulesView: View {
     @State private var page = 0
     @State private var selectedBundle = ""
     @State private var word = ""
+    @AppStorage("correctWhileTyping.v1") private var correctWhileTyping = true
     @State private var wordError = false
     @State private var knownWordMode = true
     @State private var licenseKey = ""
@@ -252,7 +256,7 @@ private struct RulesView: View {
                 Button("Готово", action: close).keyboardShortcut(.defaultAction)
             }
             Picker("Раздел", selection: $page) {
-                Text("Программы").tag(0); Text("Слова").tag(1); Text("Запуск").tag(2); Text("Клавиши").tag(3); Text("Лицензия").tag(4)
+                Text("Программы").tag(0); Text("Слова").tag(1); Text("Поведение").tag(2); Text("Клавиши").tag(3); Text("Лицензия").tag(4)
             }.pickerStyle(.segmented)
             if page == 0 {
                 Text("Выберите запущенную программу и задайте её режим. Глобальный переключатель автоматики всё равно должен быть включён.").font(.system(size: 12)).foregroundColor(.secondary)
@@ -289,10 +293,10 @@ private struct RulesView: View {
                 }.pickerStyle(.segmented)
                 Text(knownWordMode ? "Названия и термины, которые можно получать при исправлении раскладки. Ручное исправление незнакомого слова запоминается здесь." : "Эти слова автоматика пропускает. Ручное исправление остаётся доступным.").font(.system(size: 12)).foregroundColor(.secondary)
                 HStack {
-                    TextField("Например, название компании", text: $word).textFieldStyle(.roundedBorder).onSubmit(addWord)
+                    TextField("Слова через пробел или запятую", text: $word).textFieldStyle(.roundedBorder).onSubmit(addWord)
                     Button("Добавить", action: addWord)
                 }
-                if wordError { Text("Введите одно слово без пробелов, не длиннее 100 символов.").font(.system(size: 11)).foregroundColor(.orange) }
+                if wordError { Text("Проверьте список. Для словаря нужны слова из 2–100 букв одного языка.").font(.system(size: 11)).foregroundColor(.orange) }
                 ScrollView {
                     VStack(spacing: 12) {
                         ForEach(knownWordMode ? model.knownWords.keys.sorted() : model.ignoredWords, id: \.self) { item in
@@ -307,6 +311,8 @@ private struct RulesView: View {
                     }
                 }
             } else if page == 2 {
+                Toggle("Исправлять до пробела", isOn: $correctWhileTyping).toggleStyle(.switch).tint(accent)
+                Text("При включённой автоматике после паузы проверяются слова от пяти букв в конце строки.").font(.system(size: 12)).foregroundColor(.secondary)
                 Toggle("Запускать вместе с Mac", isOn: Binding(get: { model.launchAtLogin }, set: model.setLogin)).toggleStyle(.switch).tint(accent)
                 Text("При входе приложение останется в строке меню.").font(.system(size: 12)).foregroundColor(.secondary)
                 if model.loginNeedsApproval {
@@ -354,7 +360,7 @@ private struct RulesView: View {
         }.padding(28).frame(width: 650, height: 490).background(ink).preferredColorScheme(.dark)
     }
     private func addWord() {
-        wordError = !(knownWordMode ? model.addKnownWord(word) : model.addWord(word))
+        wordError = !model.addWords(word, known: knownWordMode)
         if !wordError { word = "" }
     }
 }

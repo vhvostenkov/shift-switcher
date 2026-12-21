@@ -66,6 +66,10 @@ for (before, after) in [
     ("ghbdtn@example.com ", "ghbdtn@example.com "),
     ("https://ghbdtn.ru ", "https://ghbdtn.ru "),
     ("ghbdtn123 ", "ghbdtn123 "),
+    ("«ghbdtn» ", "«привет» "),
+    ("(Ghbdtn) ", "(Привет) "),
+    ("🙂 ghbdtn: ", "🙂 привет: "),
+    ("(ghbdtn@example.com) ", "(ghbdtn@example.com) "),
     ("🙂 ghbdtn ", "🙂 привет ")
 ] {
     check(automaticValue(before) == after, "context conversion: \(before)")
@@ -74,6 +78,26 @@ check(automaticValue("ghbdtn rfr ", ignored: ["ghbdtn"]) == "ghbdtn как ", "i
 check(automaticValue("ghbdtn ", ignored: ["привет"]) == "ghbdtn ", "ignored target stays unchanged")
 check(AutomaticCorrection.plan(in: "hello ", caret: 99, valid: { _,_ in false }, ignored: { _ in false }) == nil, "invalid context caret")
 
+func early(_ input: String, _ language: String?, caret: Int? = nil, ignored: Set<String> = []) -> String? {
+    AutomaticCorrection.plan(in: input, caret: caret ?? input.utf16.count, typingLanguage: language, onlyLast: true,
+        valid: { contextDictionary[$1]?.contains($0.lowercased()) == true },
+        ignored: { ignored.contains($0.lowercased()) })?.text
+}
+check(early("Ghbdtn", "en") == "Привет", "early first word")
+check(early("руддщ", "ru") == "hello", "early reverse")
+check(early("rfr ghbdtn", "en") == "привет", "early edit leaves earlier words alone")
+check(early("rfr", "en") == nil, "wait on short input")
+check(early("ghbdtn", nil) == nil, "early disabled")
+check(early("ghbdtn", "ru") == nil, "manual layout change")
+check(early("ghbdtn", "en", ignored: ["привет"]) == nil, "early target exception")
+check(early("ghbdtn.ru", "en", caret: 6) == nil, "editing inside existing token")
+check(early("GHBDTN", "en") == nil, "uppercase identifier")
+check(early("ghbdtn-100", "en") == nil, "model number")
+check(early("ghbdtn rfr", "en") == nil, "no stale earlier edit")
+check(early("hello", "en") == nil, "valid source")
+check(AutomaticCorrection.plan(in: "вф ", caret: 3, valid: { $0 == "da" && $1 == "en" }, ignored: { _ in false }) == nil, "preserve short marking")
+check(AutomaticCorrection.continuesTyping(keyCode: 51), "backspace keeps completed word pending")
+check([36, 48, 53, 123, 124].allSatisfy { !AutomaticCorrection.continuesTyping(keyCode: $0) }, "cancel pending on navigation")
 let undoProtected = AutomaticCorrection.plan(in: "ghbdtn rfr ", caret: 11, minimumLocation: 6,
     valid: { contextDictionary[$1]?.contains($0.lowercased()) == true }, ignored: { _ in false })
 check(undoProtected.map { ("ghbdtn rfr " as NSString).replacingCharacters(in: $0.range, with: $0.text) } == "ghbdtn как ", "sentence scan respects the explicitly undone prefix")
@@ -139,6 +163,14 @@ check(!prefs.setMode(.disabled, for: "../invalid/path"), "reject invalid bundle"
 let loaded = CorrectionPreferences(defaults: isolatedDefaults)
 check(loaded.ignores("winston"), "word survives reload")
 check(loaded.mode(for: "com.apple.TextEdit", defaultExclusions: []) == .disabled, "profile survives reload")
+check(loaded.correctWhileTyping, "early mode default")
+loaded.correctWhileTyping = false
+check(!CorrectionPreferences(defaults: isolatedDefaults).correctWhileTyping, "early mode persists")
+check(loaded.addWordList("Voron, Радио  Radar", known: true), "batch dictionary")
+check(loaded.knows("радио", language: "ru") && loaded.knows("Radar", language: "en"), "batch languages")
+check(!loaded.addWordList("Test, 123", known: true) && !loaded.knows("test", language: "en"), "bad list is atomic")
+check(loaded.addWordList("X-10, WiFi", known: false) && loaded.ignores("WiFi") && loaded.ignores("x-10"), "batch exceptions")
+check(!loaded.addWordList(" , ", known: false), "empty batch")
 loaded.removeIgnoredWord("winston")
 check(!loaded.ignores("Winston"), "remove exception")
 _ = loaded.setMode(nil, for: "com.apple.Terminal")
