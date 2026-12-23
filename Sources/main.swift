@@ -333,15 +333,15 @@ final class App: NSObject, NSApplicationDelegate {
             }
             guard let field = pendingAutomaticField else { automaticDiagnostic = "missing-field-anchor"; return }
             automaticDiagnostic = "waiting-for-idle"
-            // Wait for a real typing pause. Replacing five milliseconds after
-            // space can select old text while the user is already typing ahead.
-            DispatchQueue.main.asyncAfter(deadline: .now() + (beforeSpace ? 0.55 : 0.30)) {
-                self.settleAutomatic(field, generation: generation)
+            let afterSpace = code == 49
+            let delay = AutomaticCorrection.idleDelay(afterSpace: afterSpace, hasBoundary: pendingBoundary)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                self.settleAutomatic(field, generation: generation, afterSpace: afterSpace)
             }
         }
     }
 
-    private func settleAutomatic(_ field: Field, generation: Int, previous: Field? = nil, attempts: Int = 6) {
+    private func settleAutomatic(_ field: Field, generation: Int, afterSpace: Bool, previous: Field? = nil, attempts: Int = 6) {
         guard autoGeneration == generation else { return }
         guard !paused, autoEnabled, !IsSecureEventInputEnabled(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == field.pid,
@@ -356,7 +356,10 @@ final class App: NSObject, NSApplicationDelegate {
             guard current.pid == field.pid, CFEqual(current.element, field.element), current.range.length == 0 else {
                 pendingAutomaticField = nil; automaticDiagnostic = "focus-or-selection-changed"; return
             }
-            if let previous = previous, previous.value == current.value, previous.range == current.range {
+            // Two identical stale reads can still describe the word before
+            // the space. Require its delivery before editing any earlier text.
+            if let previous, previous.value == current.value, previous.range == current.range,
+               !afterSpace || AutomaticCorrection.spaceDelivered(in: current.value, caret: current.range.location) {
                 pendingAutomaticField = nil
                 correct(automatic: true, settled: current)
                 return
@@ -365,8 +368,8 @@ final class App: NSObject, NSApplicationDelegate {
         guard attempts > 0 else {
             pendingAutomaticField = nil; automaticDiagnostic = "AX-did-not-settle"; return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
-            self.settleAutomatic(field, generation: generation, previous: current, attempts: attempts - 1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + AutomaticCorrection.settleInterval) {
+            self.settleAutomatic(field, generation: generation, afterSpace: afterSpace, previous: current, attempts: attempts - 1)
         }
     }
 

@@ -9,6 +9,21 @@ enum AutomaticCorrection {
         (keyCode <= 50 && ![36, 48].contains(keyCode)) || keyCode == 51
     }
 
+    // A space is a stronger signal than a pause inside a word. When the
+    // user keeps typing, the next key invalidates the outstanding check.
+    static let settleInterval: TimeInterval = 0.025
+    static func idleDelay(afterSpace: Bool, hasBoundary: Bool) -> TimeInterval {
+        if afterSpace { return 0.075 }
+        return hasBoundary ? 0.24 : 0.55
+    }
+
+    static func spaceDelivered(in value: String, caret: Int) -> Bool {
+        let text = value as NSString
+        guard caret > 0, caret <= text.length,
+              let scalar = UnicodeScalar(text.character(at: caret - 1)) else { return false }
+        return CharacterSet.whitespaces.contains(scalar)
+    }
+
     struct Plan {
         let range: NSRange
         let text: String
