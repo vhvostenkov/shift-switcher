@@ -312,7 +312,7 @@ private struct RulesView: View {
                 }
             } else if page == 2 {
                 Toggle("Исправлять до пробела", isOn: $correctWhileTyping).toggleStyle(.switch).tint(accent)
-                Text("При включённой автоматике после паузы проверяются слова от пяти букв в конце строки.").font(.system(size: 12)).foregroundColor(.secondary)
+                Text("Знакомые начала слов распознаются от трёх букв. Для отмены сразу нажмите ⌫.").font(.system(size: 12)).foregroundColor(.secondary)
                 Toggle("Запускать вместе с Mac", isOn: Binding(get: { model.launchAtLogin }, set: model.setLogin)).toggleStyle(.switch).tint(accent)
                 Text("При входе приложение останется в строке меню.").font(.system(size: 12)).foregroundColor(.secondary)
                 if model.loginNeedsApproval {

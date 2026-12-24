@@ -8,6 +8,7 @@ if /bin/ps -axo comm= | /usr/bin/grep -Fx -- "$PWD/$app/Contents/MacOS/Shift Swi
   exit 1
 fi
 mkdir -p build
+cp Assets/typing-words.txt build/typing-words.txt
 swiftc Sources/Core.swift Sources/AutomaticCorrection.swift Sources/CorrectionPreferences.swift Sources/Shortcuts.swift Sources/LicenseCore.swift Sources/Licensing.swift Tests/main.swift -o build/core-tests
 build/core-tests
 mkdir -p "$app/Contents/MacOS"
@@ -18,6 +19,7 @@ if [ "${CANDIDATE_BUILD:-0}" = "1" ]; then
 fi
 mkdir -p "$app/Contents/Resources"
 cp Assets/license-public-keys.json "$app/Contents/Resources/license-public-keys.json"
+cp Assets/typing-words.txt "$app/Contents/Resources/typing-words.txt"
 cp Assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 if [[ -n "${SHIFT_MAC_CODE_IDENTITY_SHA:-}" || -n "${SHIFT_MAC_CODE_KEYCHAIN:-}" ]]; then
   if [[ ! "${SHIFT_MAC_CODE_IDENTITY_SHA:-}" =~ ^[[:xdigit:]]{40}$ || ! -f "${SHIFT_MAC_CODE_KEYCHAIN:-}" ]]; then

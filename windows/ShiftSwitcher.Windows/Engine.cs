@@ -10,6 +10,9 @@ internal sealed class Settings
     public bool AutomaticUpdates { get; set; } = true;
     internal static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VHVost", "ShiftSwitcher", "settings.json");
     public bool Automatic { get; set; }
+    public bool CorrectWhileTyping { get; set; } = true;
+    internal bool ProtectsPrefix(string text) => IgnoredWords.Any(w => w.StartsWith(text, StringComparison.OrdinalIgnoreCase))
+        || KnownWords.Any(w => w.StartsWith(text, StringComparison.OrdinalIgnoreCase));
     public HashSet<string> KnownWords { get; set; } = [];
     public HashSet<string> IgnoredWords { get; set; } = [];
     internal static Settings Load()
@@ -40,7 +43,7 @@ internal sealed class Engine : IDisposable
     private readonly Func<bool> hasPro;
     private readonly Spelling spelling = new();
     private readonly DoubleShift detector = new();
-    private readonly System.Windows.Forms.Timer idle = new() { Interval = 325 };
+    private readonly System.Windows.Forms.Timer idle = new();
     private readonly System.Windows.Forms.Timer commandTimer = new() { Interval = 15 };
     private Action? command;
     private FieldTarget? commandTarget;
@@ -48,6 +51,10 @@ internal sealed class Engine : IDisposable
     private int commandAttempts;
     private FieldTarget? pending;
     private FieldState? settled;
+    private bool afterSpace, hasBoundary;
+    private string? typingLanguage;
+    private long backspaceUntil;
+    private Edit? deleting;
     private int attempts;
     private long generation;
     private Edit? edit;
@@ -67,7 +74,7 @@ internal sealed class Engine : IDisposable
         commandTimer.Tick += (_, _) => RunCommand();
     }
     private void Report(string text) => Status?.Invoke(text);
-    internal void Cancel() { generation++; detector.Reset(); idle.Stop(); commandTimer.Stop(); command = null; pending = null; settled = null; }
+    internal void Cancel() { generation++; detector.Reset(); idle.Stop(); commandTimer.Stop(); command = null; pending = null; settled = null; deleting = null; }
     internal void Pause() { Paused = !Paused; Cancel(); Report(Paused ? "На паузе" : "Готов к работе"); }
     private static bool Permitted(FieldTarget target, bool automatic)
     {
@@ -89,14 +96,30 @@ internal sealed class Engine : IDisposable
             return;
         }
         if (!input.Down) return;
-        detector.OtherKey(); generation++; idle.Stop(); settled = null;
+        detector.OtherKey(); generation++; idle.Stop(); settled = null; deleting = null;
         if (UndoShortcutAvailable && input.Control && input.Alt && !input.Windows && input.Key == 90) { ScheduleCommand(Undo); pending = null; return; }
         if (CharacterShortcutAvailable && input.Control && input.Alt && !input.Windows && input.Key == 190) { ScheduleCommand(() => Correct(false, true)); pending = null; return; }
         if (modifiers || !settings.Automatic || !hasPro() || !spelling.Ready) { pending = null; return; }
-        if (input.Key == 32) pending = TextFields.Capture();
-        else if (input.Key is 8 or 9 or 13 or 27 or 33 or 34 or 35 or 36 or 37 or 38 or 39 or 40 or 46) pending = null;
-        if (pending is null || !Permitted(pending, true)) return;
-        attempts = 6; idle.Interval = 325; idle.Start();
+        if (input.Key == 8 && edit is { } last && last.Generation == generation - 1 &&
+            Environment.TickCount64 <= backspaceUntil && !Native.ModifiersDown())
+        {
+            pending = last.Target; deleting = last; attempts = 5; idle.Interval = 35; idle.Start();
+            return;
+        }
+        afterSpace = input.Key == 32;
+        var letter = input.Key is >= 65 and <= 90 or 188 or 231;
+        var continuing = input.Key is 8 or >= 48 and <= 57 or >= 96 and <= 111 or >= 186 and <= 192 or >= 219 and <= 222;
+        if (!afterSpace && !letter && !continuing) { pending = null; return; }
+        if (pending is null) hasBoundary = false;
+        if (afterSpace || (letter && settings.CorrectWhileTyping && pending is null))
+        {
+            pending = TextFields.Capture();
+            if (pending is null || !Permitted(pending, true)) { pending = null; return; }
+            hasBoundary = afterSpace;
+        }
+        if (pending is null) return;
+        typingLanguage = letter && settings.CorrectWhileTyping ? Native.Language(pending.Window) : null;
+        attempts = 6; idle.Interval = afterSpace ? 75 : hasBoundary ? 120 : 100; idle.Start();
     }
     private void ScheduleCommand(Action action)
     {
@@ -119,19 +142,37 @@ internal sealed class Engine : IDisposable
         if (Paused || !settings.Automatic || !hasPro() || pending is null || Native.ModifiersDown()) return;
         var current = TextFields.Read(pending);
         if (current is not null && current.Selection.Length != 0) { pending = null; return; }
-        if (current is not null && settled is not null && current.Value == settled.Value && current.Selection == settled.Selection)
-        { pending = null; settled = null; Correct(true); return; }
+        if (deleting is { } previous)
+        {
+            var caret = previous.OriginalSelection.Start + previous.Range.Length - previous.Before.Length;
+            if (current is not null && previous.Generation == generation - 1 &&
+                AutomaticCorrection.BackspaceRange(previous.Expected, previous.Range, caret, current.Value, current.Selection) is { } range)
+            {
+                pending = null; deleting = null;
+                Restore(previous, current, range, new(range.Start + previous.Before.Length, 0));
+                return;
+            }
+        }
+        else if (current is not null && settled is not null && current.Value == settled.Value &&
+            current.Selection == settled.Selection && current.Revision == settled.Revision &&
+            (!afterSpace || AutomaticCorrection.SpaceDelivered(current.Value, current.Selection.Start)))
+        {
+            pending = null; settled = null;
+            if (typingLanguage is null || typingLanguage == Native.Language(current.Target.Window))
+                Correct(true, snapshot: current);
+            return;
+        }
         settled = current;
         if (--attempts <= 0) { pending = null; return; }
         idle.Interval = 25; idle.Start();
     }
     private bool Valid(string word, string language) =>
         (settings.ValidKnown(word) && Layout.Language(word) == language) || spelling.Valid(word, language);
-    internal void Correct(bool automatic, bool character = false)
+    internal void Correct(bool automatic, bool character = false, FieldState? snapshot = null)
     {
         if (Paused || (automatic && !hasPro())) return;
-        var target = TextFields.Capture();
-        var field = target is null ? null : TextFields.Read(target);
+        var target = snapshot?.Target ?? TextFields.Capture();
+        var field = snapshot ?? (target is null ? null : TextFields.Read(target));
         if (field is null || target is null || !Permitted(target, automatic))
         { if (!automatic) Report("Поле недоступно: требуется поддержка UI Automation"); return; }
         if (!automatic && !character && edit is { } last && last.Target.Same(target) && field.Value == last.Expected)
@@ -151,7 +192,8 @@ internal sealed class Engine : IDisposable
             }
             if (field.Selection.Length != 0) return;
             var plan = AutomaticCorrection.GetPlan(field.Value, field.Selection.Start, Valid,
-                word => settings.IgnoredWords.Contains(word.ToLowerInvariant()), minimum);
+                word => settings.IgnoredWords.Contains(word.ToLowerInvariant()), minimum,
+                typingLanguage, !hasBoundary, settings.ProtectsPrefix);
             if (plan is null) return;
             range = plan.Range; after = plan.Text;
         }
@@ -176,6 +218,7 @@ internal sealed class Engine : IDisposable
         var current = TextFields.Read(target);
         if (field.Selection.Length > 0 && current is not null && current.Value == expectedValue && current.Revision == field.Revision)
             TextFields.Select(current, changed);
+        backspaceUntil = automatic ? Environment.TickCount64 + 2000 : 0;
         edit = new(target, before, expectedValue, changed, field.Selection, source, generation);
         if (!automatic)
         {
@@ -193,13 +236,17 @@ internal sealed class Engine : IDisposable
         var field = TextFields.Read(previous.Target);
         if (field is null || field.Value != previous.Expected)
         { Report("Отмена недоступна: поле или текст изменились"); return; }
-        if (!TextFields.Replace(field, previous.Range, previous.Before)) { Report("Не удалось подтвердить отмену"); return; }
-        var restored = Layout.Replace(field.Value, previous.Range, previous.Before);
+        Restore(previous, field, previous.Range, previous.OriginalSelection);
+    }
+    private void Restore(Edit previous, FieldState field, TextSpan range, TextSpan selection)
+    {
+        if (!TextFields.Replace(field, range, previous.Before)) { Report("Не удалось подтвердить отмену"); return; }
+        var restored = Layout.Replace(field.Value, range, previous.Before);
         var end = previous.Range.Start + previous.Before.Length;
         protection = new(previous.Target, restored[..end], end);
         var current = TextFields.Read(previous.Target);
         if (current is not null && current.Value == restored && current.Revision == field.Revision)
-            TextFields.Select(current, previous.OriginalSelection);
+            TextFields.Select(current, selection);
         edit = null;
         Report(Native.SwitchLayout(previous.Target.Window, previous.Source) ? "Исправление отменено" : "Текст восстановлен, но Windows не сменила раскладку");
     }

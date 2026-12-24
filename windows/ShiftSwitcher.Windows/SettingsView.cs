@@ -87,6 +87,7 @@ internal sealed class SettingsView
 {
     internal SettingsForm Window { get; }
     internal CheckBox Automatic { get; } = new Toggle("Автоисправление после пробела");
+    internal CheckBox Early { get; } = new Toggle("Исправлять до пробела");
     internal CheckBox Startup { get; } = new Toggle("Запускать при входе в Windows");
     internal Button Pause { get; } = new SoftButton("Приостановить");
     internal Button SaveDictionary { get; } = new SoftButton("Сохранить словарь", true) { Width = 188 };
@@ -151,10 +152,11 @@ internal sealed class SettingsView
         liveGrid.Controls.Add(Text("Дважды Shift — исправить. Ещё раз — отменить.", 9), 0, 2);
         Pause.Dock = DockStyle.Fill; liveGrid.Controls.Add(Pause, 1, 2); live.Controls.Add(liveGrid); Add(overview, live);
         Automatic.Enabled = dictionaryReady;
-        var options = new Card { Height = 156, Dock = DockStyle.Top };
+        var options = new Card { Height = 208, Dock = DockStyle.Top };
         var optionRows = Grid(1); optionRows.Dock = DockStyle.Fill;
-        optionRows.RowStyles.Add(new(SizeType.Percent, 50)); optionRows.RowStyles.Add(new(SizeType.Percent, 50));
+        for (int row = 0; row < 3; row++) optionRows.RowStyles.Add(new(SizeType.Percent, 100f / 3));
         optionRows.Controls.Add(Option("Автоисправление · Pro", dictionaryReady ? "После пробела. Пробный Pro — 14 дней." : "Нужны языковые словари Windows RU и EN.", Automatic));
+        optionRows.Controls.Add(Option("Исправлять до пробела", "От трёх букв. Сразу отменить — Backspace.", Early));
         optionRows.Controls.Add(Option("Запускать вместе с Windows", "В фоне, без лишних окон при входе.", Startup));
         options.Controls.Add(optionRows); Add(overview, options);
         var keys = new Card { Height = 118, Dock = DockStyle.Top };

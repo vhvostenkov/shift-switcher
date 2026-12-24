@@ -155,6 +155,12 @@ internal sealed class SwitcherContext : ApplicationContext
         automatic.Checked = settings.Automatic && engine.DictionaryReady;
         automaticCheck = automatic;
         automatic.CheckedChanged += (_, _) => { if (!syncingAutomatic) SetAutomatic(automatic.Checked); };
+        view.Early.Checked = settings.CorrectWhileTyping;
+        view.Early.CheckedChanged += (_, _) =>
+        {
+            settings.CorrectWhileTyping = view.Early.Checked;
+            engine.Cancel(); SaveSettings();
+        };
         var startup = view.Startup;
         var executable = Environment.ProcessPath;
         startup.Enabled = executable is not null && Path.GetFileNameWithoutExtension(executable).Equals("ShiftSwitcher", StringComparison.OrdinalIgnoreCase);
@@ -226,6 +232,7 @@ internal sealed class SwitcherContext : ApplicationContext
             if (automaticCheck is not null) { automaticCheck.Enabled = autoMenu.Enabled; automaticCheck.Checked = automatic; }
         }
         finally { syncingAutomatic = false; }
+        if (view is not null) view.Early.Enabled = automatic;
         view?.SetLicense(license.Status, license.Message, license.HasPro, license.Ready, license.Busy, license.HasLicenseData, license.Device, license.Environment);
         var state = !keyboard.Connected ? "!" : engine.Paused ? "P" : automatic ? "A" : "M";
         tray.Text = $"Shift Switcher · {language} · {(engine.Paused ? "Пауза" : automatic ? "Авто" : "Вручную")}";

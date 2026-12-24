@@ -13,8 +13,14 @@ enum AutomaticCorrection {
     // user keeps typing, the next key invalidates the outstanding check.
     static let settleInterval: TimeInterval = 0.025
     static func idleDelay(afterSpace: Bool, hasBoundary: Bool) -> TimeInterval {
-        if afterSpace { return 0.075 }
-        return hasBoundary ? 0.24 : 0.55
+        if afterSpace { return 0.055 }
+        return hasBoundary ? 0.12 : 0.10
+    }
+
+    // When the main queue was busy, count the time already spent waiting.
+    // Always separate the two AX reads, even if the first one was late.
+    static func nextRead(afterScheduledTime lateness: TimeInterval) -> TimeInterval {
+        max(0.008, settleInterval - max(0, lateness))
     }
 
     static func spaceDelivered(in value: String, caret: Int) -> Bool {
@@ -22,6 +28,30 @@ enum AutomaticCorrection {
         guard caret > 0, caret <= text.length,
               let scalar = UnicodeScalar(text.character(at: caret - 1)) else { return false }
         return CharacterSet.whitespaces.contains(scalar)
+    }
+
+    // Only the active, unfinished token can use a prefix. A completed
+    // word always requires a dictionary match.
+    private static let prefixes: Set<String> = {
+        guard let url = Bundle.main.url(forResource: "typing-words", withExtension: "txt"),
+              let data = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        var result = Set<String>()
+        for word in data.split(whereSeparator: { $0.isWhitespace }) where word.count >= 4 {
+            for length in 3...word.count { result.insert(String(word.prefix(length))) }
+        }
+        return result
+    }()
+
+    static func backspaceRange(expected: String, edit: NSRange, caret: Int,
+                               current: String, selection: NSRange) -> NSRange? {
+        let value = expected as NSString
+        guard caret == value.length, edit.length >= 2, caret > 0,
+              selection == NSRange(location: caret - 1, length: 0),
+              value.substring(to: caret - 1) == current else { return nil }
+        if NSMaxRange(edit) == caret, expected.last?.isLetter == true {
+            return NSRange(location: edit.location, length: edit.length - 1)
+        }
+        return NSMaxRange(edit) == caret - 1 && spaceDelivered(in: expected, caret: caret) ? edit : nil
     }
 
     struct Plan {
@@ -38,14 +68,14 @@ enum AutomaticCorrection {
         var target: String { source == "ru" ? "en" : "ru" }
     }
     static func plan(in value: String, caret: Int, minimumLocation: Int = 0, typingLanguage: String? = nil, onlyLast: Bool = false,
-                     valid: (String, String) -> Bool,
+                     protectedPrefix: (String) -> Bool = { _ in false }, valid: (String, String) -> Bool,
                      ignored: (String) -> Bool) -> Plan? {
         let ns = value as NSString
         guard caret > 0, caret <= ns.length else { return nil }
         let prefix = ns.substring(to: caret)
         // Before a space, consider only an unambiguous whole word at the end
         // of the field. Edits inside an existing word wait for its boundary.
-        let includeLast = typingLanguage != nil && caret == ns.length && prefix.last?.isLetter == true
+        let includeLast = typingLanguage != nil && caret == ns.length && (prefix.last?.isLetter == true || prefix.last == ",")
         if onlyLast && !includeLast { return nil }
         let completed: String
         if includeLast {
@@ -89,7 +119,12 @@ enum AutomaticCorrection {
                 let target = source == "ru" ? "en" : "ru"
                 if ignored(token) || ignored(after) { break }
                 let sourceValid = valid(token, source)
-                let targetValid = !after.isEmpty && after.allSatisfy(\.isLetter) && valid(after, target)
+                let active = includeLast && NSMaxRange(range) == caret
+                let strongPrefix = active && source == typingLanguage && !sourceValid &&
+                    prefixes.contains(after.lowercased()) && !prefixes.contains(token.lowercased())
+                if active && (protectedPrefix(token) || protectedPrefix(after)) { break }
+                let targetValid = !after.isEmpty && after.allSatisfy(\.isLetter) &&
+                    (strongPrefix || ((!active || token.count >= 5) && valid(after, target)))
                 if token.allSatisfy(\.isLetter) || targetValid {
                     words.append(Word(range: range, before: token, after: after, source: source,
                                       sourceValid: sourceValid, targetValid: targetValid))
@@ -108,8 +143,8 @@ enum AutomaticCorrection {
         let edits = words.filter { word in
             guard word.range.location >= minimumLocation, word.before != word.after, word.targetValid else { return false }
             if includeLast, NSMaxRange(word.range) == caret {
-                guard word.source == typingLanguage, word.before.count >= 5,
-                      word.before.allSatisfy({ $0.isLetter && Layout.language(in: String($0)) == word.source })
+                guard word.source == typingLanguage, word.before.count >= 3,
+                      word.before.allSatisfy({ (word.source == "en" && $0 == ",") || ($0.isLetter && Layout.language(in: String($0)) == word.source) })
                 else { return false }
             }
             // This common two-letter marking is also accepted as English by macOS.

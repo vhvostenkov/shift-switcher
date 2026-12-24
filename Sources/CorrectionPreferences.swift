@@ -79,6 +79,11 @@ final class CorrectionPreferences {
         addWords([input], known: false)
     }
     func removeIgnoredWord(_ word: String) { state.ignoredWords.removeAll { $0 == word }; persist() }
+    func protectsPrefix(_ input: String) -> Bool {
+        let prefix = input.lowercased()
+        return state.ignoredWords.contains { $0.hasPrefix(prefix) } ||
+            knownWords.keys.contains { $0.hasPrefix(prefix) }
+    }
     func ignores(_ word: String) -> Bool { state.ignoredWords.contains(word.precomposedStringWithCanonicalMapping.lowercased()) }
     private func persist() {
         if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: key) }

@@ -58,6 +58,7 @@ final class App: NSObject, NSApplicationDelegate {
     var paused = false
     var lastEdit: Edit?
     private var lastEditGeneration: Int?
+    private var backspaceUntil: TimeInterval = 0
     var autoGeneration = 0
     private var pendingAutomaticField: Field?
     private var typingLanguage: String?
@@ -312,6 +313,14 @@ final class App: NSObject, NSApplicationDelegate {
                 pendingAutomaticField = nil; return
             }
             let generation = autoGeneration
+            if code == 51, !event.flags.contains(.maskShift), event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               time <= backspaceUntil, let edit = lastEdit, lastEditGeneration == generation - 1 {
+                pendingAutomaticField = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+                    self.undoAfterBackspace(edit, generation: generation)
+                }
+                return
+            }
             guard AutomaticCorrection.continuesTyping(keyCode: code) else {
                 pendingAutomaticField = nil
                 return
@@ -335,13 +344,14 @@ final class App: NSObject, NSApplicationDelegate {
             automaticDiagnostic = "waiting-for-idle"
             let afterSpace = code == 49
             let delay = AutomaticCorrection.idleDelay(afterSpace: afterSpace, hasBoundary: pendingBoundary)
+            let due = ProcessInfo.processInfo.systemUptime + delay
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                self.settleAutomatic(field, generation: generation, afterSpace: afterSpace)
+                self.settleAutomatic(field, generation: generation, afterSpace: afterSpace, due: due)
             }
         }
     }
 
-    private func settleAutomatic(_ field: Field, generation: Int, afterSpace: Bool, previous: Field? = nil, attempts: Int = 6) {
+    private func settleAutomatic(_ field: Field, generation: Int, afterSpace: Bool, due: TimeInterval? = nil, previous: Field? = nil, attempts: Int = 6) {
         guard autoGeneration == generation else { return }
         guard !paused, autoEnabled, !IsSecureEventInputEnabled(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == field.pid,
@@ -368,7 +378,8 @@ final class App: NSObject, NSApplicationDelegate {
         guard attempts > 0 else {
             pendingAutomaticField = nil; automaticDiagnostic = "AX-did-not-settle"; return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + AutomaticCorrection.settleInterval) {
+        let lateness = due.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+        DispatchQueue.main.asyncAfter(deadline: .now() + AutomaticCorrection.nextRead(afterScheduledTime: lateness)) {
             self.settleAutomatic(field, generation: generation, afterSpace: afterSpace, previous: current, attempts: attempts - 1)
         }
     }
@@ -430,6 +441,7 @@ final class App: NSObject, NSApplicationDelegate {
             guard license.hasPro, field.range.length == 0,
                   let plan = AutomaticCorrection.plan(in: field.value, caret: field.range.location, minimumLocation: minimumLocation,
                     typingLanguage: preferences.correctWhileTyping ? typingLanguage : nil, onlyLast: !pendingBoundary,
+                    protectedPrefix: { self.preferences.protectsPrefix($0) },
                     valid: { self.validWord($0, language: $1) }, ignored: { self.preferences.ignores($0) }) else {
                 automaticDiagnostic = "no-plan-or-protected-prefix"; return
             }
@@ -464,6 +476,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
         lastEdit = Edit(element: field.element, pid: field.pid, before: before, after: after, range: newRange, originalSelection: field.range, expectedValue: expected, sourceLanguage: sourceLanguage)
         lastEditGeneration = autoGeneration
+        backspaceUntil = automatic ? ProcessInfo.processInfo.systemUptime + 2 : 0
         if !automatic {
             protectAutomaticPrefix(field, value: expected, end: NSMaxRange(newRange))
             if before.count >= 3, after.count >= 3,
@@ -477,7 +490,7 @@ final class App: NSObject, NSApplicationDelegate {
             report("Текст исправлен, но macOS не переключила раскладку", failure: true); return
         }
         if automatic { automaticDiagnostic = "corrected" }
-        report(automatic ? "Автоматически исправлено · отмена в меню ⇧⇧" : "Раскладка исправлена · повторите \(shortcutPreferences.correction.title) для обратной замены")
+        report(automatic ? "Автоматически исправлено · отменить ⌫ или ⇧⇧" : "Раскладка исправлена · повторите \(shortcutPreferences.correction.title) для обратной замены")
     }
     private func sameField(_ field: Field) -> Field? {
         guard let current = self.field(), current.pid == field.pid, CFEqual(current.element, field.element) else { return nil }
@@ -575,6 +588,31 @@ final class App: NSObject, NSApplicationDelegate {
         }
         return false
     }
+    // The monitor is listen-only. Wait for the host to delete exactly one
+    // character, then restore only our own edit in the same field.
+    private func undoAfterBackspace(_ edit: Edit, generation: Int, retries: Int = 4) {
+        guard generation == autoGeneration, !paused, !keyboardConflict, lastEditGeneration == generation - 1,
+              let current = field(), current.pid == edit.pid, CFEqual(current.element, edit.element) else { return }
+        let caret = edit.originalSelection.location + edit.range.length - edit.before.utf16.count
+        guard let range = AutomaticCorrection.backspaceRange(expected: edit.expectedValue, edit: edit.range,
+                caret: caret, current: current.value, selection: current.range) else {
+            if retries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+                    self.undoAfterBackspace(edit, generation: generation, retries: retries - 1)
+                }
+            }
+            return
+        }
+        guard replace(field: current, range: range, text: edit.before) else { return }
+        let end = range.location + edit.before.utf16.count
+        setSelection(current.element, NSRange(location: end, length: 0))
+        let restored = (current.value as NSString).replacingCharacters(in: range, with: edit.before)
+        protectAutomaticPrefix(current, value: restored, end: end)
+        lastEdit = nil; lastEditGeneration = nil
+        switchInput(for: edit.before, language: edit.sourceLanguage)
+        report("Автоисправление отменено")
+    }
+
     @objc func undo() {
         guard let edit = lastEdit, let current = field(), current.pid == edit.pid,
               CFEqual(current.element, edit.element), current.value == edit.expectedValue else {
@@ -606,7 +644,7 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func help() {
         let alert = NSAlert()
         alert.messageText = "Shift Switcher"
-        alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. До пробела она проверяет последнее слово от пяти букв после паузы в наборе. Этот режим можно выключить в «Личные правила → Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
+        alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. После первых трёх букв она распознаёт знакомые начала слов. Сразу после автозамены нажмите Delete (⌫), чтобы вернуть исходный текст и раскладку. Этот режим можно выключить в «Личные правила → Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
         alert.runModal()
     }
     @MainActor @objc func restartForUpdate() { updater.restartWithUpdate() }

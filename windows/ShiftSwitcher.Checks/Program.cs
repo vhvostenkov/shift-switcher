@@ -58,6 +58,20 @@ foreach (var (before, after) in new[] {
     ("ghbdtn", "ghbdtn"), ("ghbdtn typing", "привет typing"), ("😀 ghbdtn ", "😀 привет ") })
     Check(Auto(before) == after, "automatic " + before);
 Check(Auto("ghbdtn rfr ", 6) == "ghbdtn как ", "protect undo prefix");
+string? Early(string input, string lang) => AutomaticCorrection.GetPlan(input, input.Length, Valid,
+    typingLanguage: lang, onlyLast: true)?.Text;
+foreach (var (input, expected) in new[] { ("jgz", "опя"), ("Ghb", "При"), ("руд", "hel"), ("hf,", "раб"), ("ljl", "дод") })
+    Check(Early(input, Layout.Language(input)!) == expected, "early prefix " + input);
+foreach (var input in new[] { "hello", "jg", "JGZ", "ghbdtn@site.ru", "ghbdtn123", "mesh wifi", "https://ghbdtn", "GHBDTN" })
+    Check(Early(input, "en") is null, "protected prefix " + input);
+Check(Auto("jgz ") == "jgz " && Early("jgz", "ru") == null, "completed or switched prefix");
+Check(Auto("(ghbdtn) «ghbdtn» ghbdtn: ") == "(привет) «привет» привет: ", "wrappers");
+Check(AutomaticCorrection.GetPlan("ghb", 3, Valid, typingLanguage: "en", protectedPrefix: w => "привет".StartsWith(w)) == null, "protected longer word");
+Check(AutomaticCorrection.BackspaceRange("при ", new(0,3), 4, "при", new(3,0)) == new TextSpan(0,3), "undo space");
+Check(AutomaticCorrection.BackspaceRange("при", new(0,3), 3, "пр", new(2,0)) == new TextSpan(0,2), "undo letter");
+Check(AutomaticCorrection.BackspaceRange("при", new(0,3), 3, "др", new(2,0)) == null, "reject changed text");
+Check(AutomaticCorrection.BackspaceRange("при.", new(0,3), 4, "при", new(3,0)) == null, "delete punctuation normally");
+Check(AutomaticCorrection.SpaceDelivered("abc ", 4) && !AutomaticCorrection.SpaceDelivered("abc ", 3), "space caret");
 var shift = new DoubleShift();
 Check(!shift.Shift(160, true, 0, false), "first down");
 Check(!shift.Shift(160, false, .05, false), "first up");
