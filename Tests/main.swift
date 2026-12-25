@@ -228,18 +228,39 @@ check(!legacyPreferences.knows("voron", language: "en"), "learned word can be re
 legacyDefaults.removePersistentDomain(forName: legacySuite)
 
 let shortcutPrefs = ShortcutPreferences(defaults: isolatedDefaults)
-check(shortcutPrefs.correction == .doubleShift, "double shift remains default")
-check(!shortcutPrefs.keyboardUndo, "keyboard undo opt in")
-shortcutPrefs.correction = .controlOptionSpace
-shortcutPrefs.keyboardUndo = true
-let loadedShortcuts = ShortcutPreferences(defaults: isolatedDefaults)
-check(loadedShortcuts.correction == .controlOptionSpace, "shortcut persists")
-check(loadedShortcuts.keyboardUndo, "undo shortcut persists")
+check(shortcutPrefs[.correction] == .doubleShift, "double shift remains default")
+check(shortcutPrefs.quickUndo && shortcutPrefs[.undo] == .disabled, "only quick undo enabled by default")
+check(shortcutPrefs[.character] == .chord("⌃⌥", "."), "single character default")
+isolatedDefaults.set("controlOptionSpace", forKey: "correctionShortcut.v1")
+isolatedDefaults.set(true, forKey: "keyboardUndo.v1")
+check(shortcutPrefs[.correction] == .chord("⌃⌥", "Пробел"), "legacy correction preserved")
+check(shortcutPrefs[.undo] == .chord("⌃⌥", "Z"), "legacy undo preserved")
 isolatedDefaults.set("unknownShortcut", forKey: "correctionShortcut.v1")
-check(shortcutPrefs.correction == .doubleShift, "unknown shortcut falls back safely")
-shortcutPrefs.correction = .doubleShift
-shortcutPrefs.keyboardUndo = false
-check(loadedShortcuts.correction == .doubleShift && !loadedShortcuts.keyboardUndo, "shortcut reset survives reload")
+check(shortcutPrefs[.correction] == .doubleShift, "unknown shortcut falls back safely")
+shortcutPrefs[.correction] = .chord("⌃⇧", "G")
+shortcutPrefs[.undo] = .disabled
+shortcutPrefs[.character] = .chord("⌥⇧", "2")
+let loadedShortcuts = ShortcutPreferences(defaults: isolatedDefaults)
+check(loadedShortcuts.quickUndo, "custom actions do not disable quick undo")
+shortcutPrefs.quickUndo = false
+check(!loadedShortcuts.quickUndo, "quick undo opt out persists")
+shortcutPrefs[.undo] = .chord("⌃⌥", "Z")
+check(!loadedShortcuts.quickUndo && loadedShortcuts[.undo] == .chord("⌃⌥", "Z"), "normal undo independent of quick undo")
+shortcutPrefs[.undo] = .disabled
+check(loadedShortcuts[.correction] == .chord("⌃⇧", "G"), "custom correction survives reload")
+check(loadedShortcuts[.undo] == .disabled, "disabled undo survives reload")
+check(loadedShortcuts[.character] == .chord("⌥⇧", "2"), "custom character survives reload")
+shortcutPrefs[.correction] = .disabled
+shortcutPrefs[.correction] = .chord("", "A")
+shortcutPrefs[.correction] = .chord("⌘", "Q")
+shortcutPrefs[.correction] = .chord("⌃⌥", "unknown")
+check(loadedShortcuts[.correction] == .chord("⌃⇧", "G"), "unsafe or invalid bindings rejected")
+for action in ShortcutAction.allCases {
+    shortcutPrefs[action] = action.standard
+    check(loadedShortcuts[action] == action.standard, "reset overrides legacy binding")
+}
+isolatedDefaults.set(Data([0]), forKey: "shortcut.v2.1")
+check(loadedShortcuts[.correction] == .doubleShift, "corrupt preference falls back")
 isolatedDefaults.removePersistentDomain(forName: suiteName)
 
 let testSigner = Curve25519.Signing.PrivateKey()

@@ -41,6 +41,8 @@ final class App: NSObject, NSApplicationDelegate {
     let license = LicenseManager()
     let shortcutPreferences = ShortcutPreferences(defaults: .standard)
     let shortcuts = GlobalShortcuts()
+    var correctionShortcut: Shortcut { shortcuts.active[.correction] ?? .doubleShift }
+    var undoShortcut: Shortcut { shortcuts.active[.undo] ?? .disabled }
     private var shortcutGate = ShortcutGate()
     var settingsWindow: SettingsWindow?
     var acceptance: NativeAcceptance?
@@ -102,7 +104,7 @@ final class App: NSObject, NSApplicationDelegate {
         autoItem = item("Автоисправление RU ↔ EN · Pro", #selector(toggleAuto), menu)
         autoItem.state = autoEnabled && license.hasPro ? .on : .off
         pauseItem = item("Пауза", #selector(togglePause), menu)
-        _ = item("Исправить символ слева от курсора · ⌃⌥.", #selector(correctCharacter), menu)
+        _ = item("Исправить символ слева от курсора", #selector(correctCharacter), menu)
         _ = item("Отменить последнее исправление", #selector(undo), menu)
         menu.addItem(.separator())
         _ = item("Разрешить управление текстом…", #selector(permissions), menu)
@@ -137,14 +139,13 @@ final class App: NSObject, NSApplicationDelegate {
             else if action == 2 { self.undo() }
             else if action == 3 { self.correct(automatic: false, character: true) }
         }
-        if !shortcuts.setCharacterCorrection() { report("⌃⌥. занято: исправление символа доступно в меню") }
-        if !shortcuts.setCorrection(shortcutPreferences.correction) {
-            shortcutPreferences.correction = .doubleShift
-            report("Горячая клавиша занята — используйте двойной Shift")
-        }
-        if !shortcuts.setUndo(shortcutPreferences.keyboardUndo) {
-            shortcutPreferences.keyboardUndo = false
-            report("Клавиша отмены занята — отмена доступна в меню")
+        for action in ShortcutAction.allCases {
+            let requested = shortcutPreferences[action]
+            if !shortcuts.bind(action, to: requested) {
+                let fallback: Shortcut = action == .character ? .disabled : action.standard
+                _ = shortcuts.bind(action, to: fallback)
+                report("\(requested.title) занято. Проверьте раздел «Клавиши».")
+            }
         }
         fputs("accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess())\n", stderr)
         connect()
@@ -297,7 +298,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
         tapThread?.name = "Shift Switcher keyboard monitor"
         tapThread?.start()
-        report(AXIsProcessTrusted() ? "Готово — \(shortcutPreferences.correction.title)" : "Нужен доступ: Универсальный доступ")
+        report(AXIsProcessTrusted() ? "Готово — \(correctionShortcut.title)" : "Нужен доступ: Универсальный доступ")
     }
     func handle(_ type: CGEventType, _ event: CGEvent) {
         guard event.getIntegerValueField(.eventSourceUserData) != 0x535357 else { return }
@@ -317,7 +318,7 @@ final class App: NSObject, NSApplicationDelegate {
                 // Device-specific flags distinguish left/right releases when both are held.
                 let deviceMask: UInt64 = code == 56 ? 0x00000002 : 0x00000004
                 let down = event.flags.rawValue & deviceMask != 0
-                if detector.shift(code: code, down: down, time: time, otherModifiers: !modifiers.isEmpty), shortcutPreferences.correction == .doubleShift {
+                if detector.shift(code: code, down: down, time: time, otherModifiers: !modifiers.isEmpty), correctionShortcut == .doubleShift {
                     autoGeneration += 1
                     DispatchQueue.main.async { self.correct(automatic: false) }
                 }
@@ -345,7 +346,7 @@ final class App: NSObject, NSApplicationDelegate {
                 pendingAutomaticField = nil; return
             }
             let generation = autoGeneration
-            if code == 51, event.flags.contains(.maskShift), event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+            if code == 51, shortcutPreferences.quickUndo, event.flags.contains(.maskShift), event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
                time <= backspaceUntil, let edit = lastEdit, lastEditGeneration == generation - 1 {
                 pendingAutomaticField = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
@@ -522,7 +523,8 @@ final class App: NSObject, NSApplicationDelegate {
             report("Текст исправлен, но macOS не переключила раскладку", failure: true); return
         }
         if automatic { automaticDiagnostic = "corrected" }
-        report(automatic ? "Автоматически исправлено · отменить ⇧⌫ или ⇧⇧" : "Раскладка исправлена · повторите \(shortcutPreferences.correction.title) для обратной замены")
+        let undoHint = shortcutPreferences.quickUndo ? "⇧⌫" : (undoShortcut == .disabled ? correctionShortcut.title : undoShortcut.title)
+        report(automatic ? "Автоматически исправлено · отменить \(undoHint)" : "Раскладка исправлена · повторите \(correctionShortcut.title) для обратной замены")
     }
     private func sameField(_ field: Field) -> Field? {
         guard let current = self.field(), current.pid == field.pid, CFEqual(current.element, field.element) else { return nil }
@@ -676,7 +678,7 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func help() {
         let alert = NSAlert()
         alert.messageText = "Shift Switcher"
-        alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. После первых трёх букв она распознаёт знакомые начала слов. Сразу после автозамены нажмите Shift + Delete (⇧⌫), чтобы вернуть исходный текст и раскладку. Этот режим можно выключить в «Личные правила → Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
+        alert.informativeText = "Выделите текст и используйте \(correctionShortcut.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. После первых трёх букв она распознаёт знакомые начала слов. Повторите сочетание исправления для отмены. Отдельная клавиша отмены настраивается в разделе «Клавиши», момент срабатывания — в разделе «Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
         alert.runModal()
     }
     @MainActor @objc func restartForUpdate() { updater.restartWithUpdate() }

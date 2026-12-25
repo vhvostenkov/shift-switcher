@@ -9,8 +9,8 @@ final class NativeAcceptance {
     let output: URL
     let fixture: URL
     let originalAuto: Bool
-    let originalShortcut: CorrectionShortcut
-    let originalKeyboardUndo: Bool
+    let originalShortcut: Shortcut
+    let originalKeyboardUndo: Shortcut
     let originalVoronKnown: Bool
     var results: [[String: Any]] = []
     var editor: NSRunningApplication?
@@ -22,8 +22,8 @@ final class NativeAcceptance {
         output = folder.appendingPathComponent(target.map { "compatibility-" + $0 + ".json" } ?? "native-acceptance.json")
         fixture = folder.appendingPathComponent("ShiftSwitcher-native-test-\(Int(Date().timeIntervalSince1970)).txt")
         originalAuto = app.autoEnabled
-        originalShortcut = app.shortcutPreferences.correction
-        originalKeyboardUndo = app.shortcutPreferences.keyboardUndo
+        originalShortcut = app.correctionShortcut
+        originalKeyboardUndo = app.undoShortcut
         originalVoronKnown = app.preferences.knows("voron", language: "en")
     }
     func start() {
@@ -32,8 +32,7 @@ final class NativeAcceptance {
             finish(); return
         }
         originalInput = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
-        _ = app.shortcuts.setCorrection(.doubleShift)
-        app.shortcutPreferences.correction = .doubleShift
+        _ = app.shortcuts.bind(.correction, to: .doubleShift)
         if let target = target {
             guard ["com.apple.Safari", "com.google.Chrome", "com.apple.Notes"].contains(target),
                   let running = NSRunningApplication.runningApplications(withBundleIdentifier: target).first else {
@@ -217,10 +216,9 @@ final class NativeAcceptance {
             let field = self.field()
             let changed = field?.value == "hello "
             self.record("automatic_ru_to_en", changed, "value=\(field?.value ?? "<unavailable>")")
-            guard self.app.shortcuts.setUndo(true) else {
+            guard self.app.shortcuts.bind(.undo, to: .chord("⌃⌥", "Z")) else {
                 self.record("automatic_undo_registration", false, "Undo shortcut occupied"); self.finish(); return
             }
-            self.app.shortcutPreferences.keyboardUndo = true
             self.postChord(6)
             self.later(0.6) {
                 self.record("automatic_undo_hotkey", changed && self.field()?.value == "руддщ ", "Control+Option+Z restores automatic correction and space")
@@ -238,11 +236,9 @@ final class NativeAcceptance {
     }
     func manualShortcut() {
         app.autoEnabled = false
-        guard app.shortcuts.setCorrection(.controlOptionSpace), app.shortcuts.setUndo(true) else {
+        guard app.shortcuts.bind(.correction, to: .chord("⌃⌥", "Пробел")), app.shortcuts.bind(.undo, to: .chord("⌃⌥", "Z")) else {
             record("hotkey_registration", false, "Test shortcuts occupied"); finish(); return
         }
-        app.shortcutPreferences.correction = .controlOptionSpace
-        app.shortcutPreferences.keyboardUndo = true
         guard prepare("ghbdtn", range: NSRange(location: 0, length: 6)) else { finish(); return }
         postChord(49)
         later(0.6) {
@@ -262,8 +258,7 @@ final class NativeAcceptance {
     }
     func longSelection() {
         app.autoEnabled = false
-        guard app.shortcuts.setCorrection(.doubleShift) else { record("long_selection", false, "Shortcut unavailable"); finish(); return }
-        app.shortcutPreferences.correction = .doubleShift
+        guard app.shortcuts.bind(.correction, to: .doubleShift) else { record("long_selection", false, "Shortcut unavailable"); finish(); return }
         let input = String(repeating: "ghbdtn ", count: 8) + "😀 "
         guard prepare(input, range: NSRange(location: 0, length: input.utf16.count)) else { finish(); return }
         doubleShift {
@@ -515,8 +510,9 @@ final class NativeAcceptance {
     func finish() {
         if !originalVoronKnown { app.preferences.removeKnownWord("voron") }
         postShift(false) // Always release the modifier owned by this test.
-        if app.shortcuts.setCorrection(originalShortcut) { app.shortcutPreferences.correction = originalShortcut }
-        if app.shortcuts.setUndo(originalKeyboardUndo) { app.shortcutPreferences.keyboardUndo = originalKeyboardUndo }
+        _ = app.shortcuts.bind(.undo, to: .disabled)
+        _ = app.shortcuts.bind(.correction, to: originalShortcut)
+        _ = app.shortcuts.bind(.undo, to: originalKeyboardUndo)
         app.autoEnabled = originalAuto
         app.autoItem.state = originalAuto ? .on : .off
         app.detector.reset(); app.autoGeneration += 1

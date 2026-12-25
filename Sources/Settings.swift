@@ -15,8 +15,9 @@ final class SettingsModel: ObservableObject {
     @Published var knownWords: [String: String] = [:]
     @Published var launchAtLogin = false
     @Published var loginNeedsApproval = false
-    @Published var correctionShortcut = CorrectionShortcut.doubleShift
-    @Published var keyboardUndo = false
+    @Published var bindings: [ShortcutAction: Shortcut] = [:]
+    var correctionShortcut: Shortcut { bindings[.correction] ?? .doubleShift }
+    @Published var early = true
     @Published var shortcutError = ""
     @Published var proAvailable = false
     @Published var licenseStatus = ""
@@ -36,8 +37,8 @@ final class SettingsModel: ObservableObject {
         appModes = app.preferences.appModes; ignoredWords = app.preferences.ignoredWords; knownWords = app.preferences.knownWords
         launchAtLogin = SMAppService.mainApp.status == .enabled
         loginNeedsApproval = SMAppService.mainApp.status == .requiresApproval
-        correctionShortcut = app.shortcutPreferences.correction
-        keyboardUndo = app.shortcutPreferences.keyboardUndo
+        bindings = app.shortcuts.active
+        early = app.preferences.correctWhileTyping
         app.license.refresh(); proAvailable = app.license.hasPro
         automatic = app.autoEnabled && proAvailable
         licenseStatus = !app.license.storageReady ? "Free · данные лицензии недоступны" : app.license.clockBackwards ? "Проверьте дату компьютера" : app.license.ownerLicense ? "Лицензия владельца · Pro" : app.license.licensed ? (app.license.environment == "DEMO" ? "DEMO · Pro активирован" : "Pro активирован") : app.license.days > 0 ? "Pro: осталось \(app.license.days) дн. из 14" : "Free · пробный Pro завершён"
@@ -56,20 +57,22 @@ final class SettingsModel: ObservableObject {
     }
     func removeKnownWord(_ word: String) { app?.preferences.removeKnownWord(word); refresh() }
     func removeWord(_ word: String) { app?.preferences.removeIgnoredWord(word); refresh() }
-    func setShortcut(_ value: CorrectionShortcut) {
-        guard let app = app else { return }
-        if app.shortcuts.setCorrection(value) {
-            app.shortcutPreferences.correction = value
-            app.detector.reset(); app.autoGeneration += 1; shortcutError = ""
-        } else { shortcutError = "⌃⌥Пробел занят другой программой. Выберите другое сочетание или освободите его." }
+    func setShortcut(_ action: ShortcutAction, _ value: Shortcut) -> Bool {
+        guard let app = app else { return false }
+        guard app.shortcuts.bind(action, to: value) else {
+            shortcutError = "\(value.title) уже занято. Прежнее сочетание сохранено."
+            return false
+        }
+        app.shortcutPreferences[action] = value
+        app.detector.reset(); app.autoGeneration += 1; shortcutError = ""
         refresh()
+        return true
     }
-    func setKeyboardUndo(_ value: Bool) {
-        guard let app = app else { return }
-        if app.shortcuts.setUndo(value) {
-            app.shortcutPreferences.keyboardUndo = value; shortcutError = ""
-        } else { shortcutError = "⌃⌥Z занят другой программой. Отмена остаётся доступной в меню ⇧⇧." }
-        refresh()
+    func setTiming(_ choice: Int) {
+        guard let app = app, proAvailable else { return }
+        if choice != 0 { app.preferences.correctWhileTyping = choice == 2 }
+        app.autoGeneration += 1
+        setAutomatic(choice != 0)
     }
     func setLogin(_ enabled: Bool) {
         do {
@@ -139,14 +142,18 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 7) {
-                            Text("ДВА НАЖАТИЯ. НУЖНЫЕ БУКВЫ.").font(.system(size: 9, weight: .semibold, design: .monospaced)).tracking(1.5).foregroundColor(accent)
+                            Text(model.correctionShortcut == .doubleShift ? "ДВА НАЖАТИЯ. НУЖНЫЕ БУКВЫ." : "ПРИМЕР ИСПРАВЛЕНИЯ").font(.system(size: 9, weight: .semibold, design: .monospaced)).tracking(1.5).foregroundColor(accent)
                             Text(converted ? "привет, мир" : "ghbdtn, vbh").font(.system(size: 32, weight: .medium, design: .monospaced)).tracking(-1)
                         }
                         Spacer()
                         Button { withAnimation(.easeInOut(duration: 0.18)) { converted.toggle() } } label: {
                             VStack(spacing: 4) {
-                                Image(systemName: "shift").font(.system(size: 28, weight: .medium))
-                                Text("× 2").font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                if model.correctionShortcut == .doubleShift {
+                                    Image(systemName: "shift").font(.system(size: 28, weight: .medium))
+                                    Text("× 2").font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                } else {
+                                    Text(model.correctionShortcut.title).font(.headline).lineLimit(1).minimumScaleFactor(0.55)
+                                }
                             }.foregroundColor(accent).frame(width: 68, height: 68)
                                 .background(Color.white.opacity(0.06)).cornerRadius(14)
                                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(accent.opacity(0.25), lineWidth: 1))
@@ -171,7 +178,7 @@ struct SettingsView: View {
                 }.padding(.top, 1)
                 HStack(spacing: 10) {
                     permission("Универсальный доступ", subtitle: "Чтобы исправлять текст", enabled: model.accessibility) { model.app?.permissions() }
-                    permission("Мониторинг ввода", subtitle: "Чтобы распознавать ⇧⇧", enabled: model.monitoring) { model.openMonitoring() }
+                    permission("Мониторинг ввода", subtitle: "Для работы с клавиатурой", enabled: model.monitoring) { model.openMonitoring() }
                 }
                 HStack {
                     Text("Парольные поля пропускаются. В терминалах и редакторах кода автоматика по умолчанию отключена.")
@@ -232,7 +239,7 @@ private struct RulesView: View {
     @State private var page = 0
     @State private var selectedBundle = ""
     @State private var word = ""
-    @AppStorage("correctWhileTyping.v1") private var correctWhileTyping = true
+    @AppStorage("quickUndo.v1") private var quickUndo = true
     @State private var wordError = false
     @State private var knownWordMode = true
     @State private var licenseKey = ""
@@ -311,21 +318,30 @@ private struct RulesView: View {
                     }
                 }
             } else if page == 2 {
-                Toggle("Исправлять до пробела", isOn: $correctWhileTyping).toggleStyle(.switch).tint(accent)
-                Text("Знакомые начала слов распознаются от трёх букв. Для отмены сразу нажмите ⇧⌫.").font(.system(size: 12)).foregroundColor(.secondary)
+                Text("Когда исправлять раскладку").font(.headline)
+                Picker("Когда исправлять", selection: Binding(get: { model.automatic ? (model.early ? 2 : 1) : 0 }, set: model.setTiming)) {
+                    Text("Только вручную").tag(0)
+                    Text("После пробела").tag(1)
+                    Text("При наборе и после пробела").tag(2)
+                }.pickerStyle(.segmented).labelsHidden().disabled(!model.proAvailable)
+                Text(model.proAvailable ? "При наборе знакомые начала слов распознаются от трёх букв после короткой паузы." : "Для автоматического исправления нужен Pro. Горячие клавиши доступны бесплатно.").font(.system(size: 12)).foregroundColor(.secondary)
                 Toggle("Запускать вместе с Mac", isOn: Binding(get: { model.launchAtLogin }, set: model.setLogin)).toggleStyle(.switch).tint(accent)
                 Text("После сбоя приложение перезапустится. После обычного выхода останется закрытым.").font(.system(size: 12)).foregroundColor(.secondary)
                 if model.loginNeedsApproval {
                     Text("Подтвердите автозапуск в настройках macOS → Основные → Объекты входа.").font(.system(size: 12)).foregroundColor(.orange)
                 }
             } else if page == 3 {
-                Picker("Исправить выделение или последнее слово", selection: Binding(get: { model.correctionShortcut }, set: model.setShortcut)) {
-                    ForEach(CorrectionShortcut.allCases, id: \.rawValue) { Text($0.title).tag($0) }
+                VStack(spacing: 0) {
+                    ForEach(ShortcutAction.allCases, id: \.self) { action in
+                        if action != .correction { Divider() }
+                        ShortcutRow(model: model, action: action)
+                    }
+                }.padding(.horizontal, 14).background(Color.white.opacity(0.05)).cornerRadius(12)
+                VStack(alignment: .leading, spacing: 5) {
+                    Toggle("Быстрая отмена автозамены по ⇧⌫", isOn: $quickUndo).toggleStyle(.switch).tint(accent)
+                    Text("В течение двух секунд, пока вы не продолжили набор. Обычная ⌫ удаляет символ.").font(.system(size: 12)).foregroundColor(.secondary)
                 }
-                Text("⌃ — Control, ⌥ — Option. Используется только выбранное сочетание.").font(.system(size: 12)).foregroundColor(.secondary)
-                Toggle("Отменять последнее исправление по ⌃⌥Z", isOn: Binding(get: { model.keyboardUndo }, set: model.setKeyboardUndo)).toggleStyle(.switch).tint(accent)
-                Text("Отмена работает, пока текст поля не изменился. Она также доступна в меню ⇧⇧.").font(.system(size: 12)).foregroundColor(.secondary)
-                if !model.shortcutError.isEmpty { Text(model.shortcutError).font(.system(size: 12)).foregroundColor(.orange) }
+                if !model.shortcutError.isEmpty { Text(model.shortcutError).font(.caption).foregroundColor(.orange) }
             }
             if page == 4 {
                 Text(model.licenseStatus).font(.system(size: 20, weight: .semibold))
@@ -362,5 +378,57 @@ private struct RulesView: View {
     private func addWord() {
         wordError = !model.addWords(word, known: knownWordMode)
         if !wordError { word = "" }
+    }
+}
+
+private struct ShortcutRow: View {
+    @ObservedObject var model: SettingsModel
+    let action: ShortcutAction
+    @State private var editing = false
+    @State private var modifiers = "⌃⌥"
+    @State private var key = "Пробел"
+    private var current: Shortcut { model.bindings[action] ?? action.standard }
+
+    var body: some View {
+        HStack {
+            Text(action.title).font(.system(size: 13, weight: .medium))
+            Spacer()
+            Button(current.title) {
+                if case let .chord(m, k) = current {
+                    modifiers = m; key = k
+                } else {
+                    modifiers = "⌃⌥"; key = action == .correction ? "Пробел" : action == .undo ? "Z" : "."
+                }
+                model.shortcutError = ""; editing = true
+            }.frame(width: 132).foregroundColor(accent)
+                .accessibilityLabel("Изменить \(action.title), \(current.title)")
+                .popover(isPresented: $editing) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(action.title).font(.headline)
+                        HStack {
+                            Picker("Модификаторы", selection: $modifiers) {
+                                ForEach(Shortcut.modifiers, id: \.self) { Text($0) }
+                            }
+                            Picker("Клавиша", selection: $key) {
+                                ForEach(Shortcut.keys.keys.sorted(), id: \.self) { Text($0) }
+                            }
+                        }.labelsHidden()
+                        Text("⌃ Control   ⌥ Option   ⇧ Shift   ⌘ Command\nКлавиши указаны по английской раскладке.").font(.caption).foregroundColor(.secondary)
+                        if !model.shortcutError.isEmpty { Text(model.shortcutError).foregroundColor(.orange).font(.caption) }
+                        HStack {
+                            if action != .correction {
+                                Button("Выключить") { apply(.disabled) }
+                            }
+                            Spacer()
+                            Button("Отмена") { model.shortcutError = ""; editing = false }
+                            Button("Применить") { apply(.chord(modifiers, key)) }.buttonStyle(.borderedProminent)
+                        }
+                    }.padding(18).frame(width: 365)
+                }
+            Button("По умолчанию") { apply(action.standard) }.disabled(current == action.standard)
+        }.frame(height: 52)
+    }
+    private func apply(_ value: Shortcut) {
+        if model.setShortcut(action, value) { editing = false }
     }
 }
