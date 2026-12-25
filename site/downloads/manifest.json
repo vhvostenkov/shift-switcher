@@ -1,21 +1,21 @@
 {
   "schema": 1,
   "channel": "stable",
-  "version": "1.1.1",
+  "version": "1.2.6",
   "downloads": {
-    "windows": {
-      "filename": "Shift-Switcher-Windows.zip",
-      "bytes": 72491723,
-      "sha256": "d18e18fe26383ad7350182382e8fbf130963a4c4b2cd70006a06f8b7200ebbaf",
-      "binary_sha256": "7171ad58a995f6f0f17922a8e2f1a37bfa8fd7bf262ed70191ffc1d4667f3e4a",
-      "source_commit": "a3009dca9af3c3eda2f0aa774ca26a1fb8ce74dd"
-    },
     "mac": {
       "filename": "Shift-Switcher-Mac.zip",
-      "bytes": 2023097,
-      "sha256": "e60ba6cf7efc91de1688ecbb504cb5242c76674ae59754557daa109477a33cc2",
-      "binary_sha256": "6cadb2e8a439e0ef942a00d4827ad488c7c8eba8e0d251a39eab1d0de3c6babc",
-      "source_commit": "a3009dca9af3c3eda2f0aa774ca26a1fb8ce74dd"
+      "bytes": 2081808,
+      "sha256": "a148001258e165ab584ff382bd129a32ec350505884402046a461c9c079cea36",
+      "binary_sha256": "5ce5f05ed9368d6288603d8a1aa24386bb05f6021e522955a818ca78626098e9",
+      "source_commit": "7fe2731f82e48c38c638461d319c8cc0c8e453a6"
+    },
+    "windows": {
+      "filename": "Shift-Switcher-Windows.zip",
+      "bytes": 72501136,
+      "sha256": "d5f041f5bc8bab1e5af7f04cab7b6a8b46202e08e3da32bb74dd3ec3d02e634c",
+      "binary_sha256": "8c5f74964ecb68be8b19e73d161aa823769c9a6cfe7b39d8ea610b6dbc1e5c61",
+      "source_commit": "69dcda65db01e52638f16f069f30735c2f98e80d"
     }
   }
 }
