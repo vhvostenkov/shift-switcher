@@ -1,3 +1,4 @@
+using Shortcut = ShiftSwitcher.Core.Shortcut;
 using System.Runtime.InteropServices;
 
 namespace ShiftSwitcher.Windows;
@@ -81,28 +82,39 @@ internal static class Native
 
 internal sealed class Hotkeys : System.Windows.Forms.NativeWindow, IDisposable
 {
-    internal bool UndoAvailable { get; private set; }
-    internal bool CharacterAvailable { get; private set; }
+    private readonly int[] ids = new int[3];
+    private readonly Shortcut[] active = [Shortcut.DoubleShift, default, default];
     private bool disposed;
+    internal Shortcut this[int action] => active[action];
     internal Hotkeys()
     {
         CreateHandle(new System.Windows.Forms.CreateParams { Caption = "Shift Switcher hotkeys", Parent = new nint(-3) });
-        UndoAvailable = Native.RegisterHotKey(Handle, 1, 0x4003, 90); // Ctrl+Alt+Z, no repeat.
-        CharacterAvailable = Native.RegisterHotKey(Handle, 2, 0x4003, 190);
     }
-    // KeyboardMonitor observes the original key and schedules work after key-up.
-    // Registration reserves the chord so the focused application cannot act on it too.
+    internal bool Bind(int action, Shortcut next)
+    {
+        if (disposed || !next.Valid(action)) return false;
+        if (active[action] == next) return true;
+        // Reserve a second ID first so conflicts cannot discard the old binding.
+        var id = 0;
+        if (next.Modifiers != 0)
+        {
+            id = ids[action] == action + 1 ? action + 4 : action + 1;
+            if (active.Contains(next) || !Native.RegisterHotKey(Handle, id, (uint)next.Modifiers | 0x4000, (uint)next.Key))
+                return false;
+        }
+        if (ids[action] != 0) Native.UnregisterHotKey(Handle, ids[action]);
+        ids[action] = id; active[action] = next;
+        return true;
+    }
     public void Dispose()
     {
         if (disposed) return; disposed = true;
-        if (UndoAvailable) Native.UnregisterHotKey(Handle, 1);
-        if (CharacterAvailable) Native.UnregisterHotKey(Handle, 2);
-        UndoAvailable = CharacterAvailable = false;
+        foreach (var id in ids) if (id != 0) Native.UnregisterHotKey(Handle, id);
         DestroyHandle();
     }
 }
 
-internal readonly record struct KeyEvent(int Key, bool Down, double Time, bool Control, bool Alt, bool Windows);
+internal readonly record struct KeyEvent(int Key, bool Down, double Time, bool Control, bool Alt, bool Windows, bool Shift, bool Repeated);
 
 internal sealed class KeyboardMonitor : IDisposable
 {
@@ -112,8 +124,10 @@ internal sealed class KeyboardMonitor : IDisposable
     private readonly Native.HookProc keyboardProc, mouseProc;
     private readonly HashSet<int> modifiers = [];
     private uint threadId;
+    private int heldKey;
     private readonly Thread thread;
-    internal bool Connected { get; private set; }
+    internal volatile bool Connected;
+    internal bool Stopped => !thread.IsAlive;
     private readonly ManualResetEventSlim ready = new();
 
     internal KeyboardMonitor(Action<KeyEvent> key, Action click, SynchronizationContext dispatcher)
@@ -126,7 +140,7 @@ internal sealed class KeyboardMonitor : IDisposable
     private void Run()
     {
         threadId = Native.GetCurrentThreadId();
-        foreach (var vk in new[] { 17, 162, 163, 18, 164, 165, 91, 92 })
+        foreach (var vk in new[] { 160, 161, 162, 163, 164, 165, 91, 92 })
             if ((Native.GetAsyncKeyState(vk) & 0x8000) != 0) modifiers.Add(vk);
         var module = Native.GetModuleHandleW(null);
         var keyboard = Native.SetWindowsHookExW(13, keyboardProc, module, 0);
@@ -151,10 +165,13 @@ internal sealed class KeyboardMonitor : IDisposable
                 if (down) Native.PhysicalInput();
                 var vk = (int)value.Key;
                 // The hook runs before GetAsyncKeyState updates; track modifier events.
-                if (vk is 17 or 162 or 163 or 18 or 164 or 165 or 91 or 92)
+                if (vk is 16 or 160 or 161 or 17 or 162 or 163 or 18 or 164 or 165 or 91 or 92)
                 { if (down) modifiers.Add(vk); else modifiers.Remove(vk); }
                 var input = new KeyEvent(vk, down, value.Time / 1000d,
-                    modifiers.Overlaps([17, 162, 163]), modifiers.Overlaps([18, 164, 165]), modifiers.Overlaps([91, 92]));
+                    modifiers.Overlaps([17, 162, 163]), modifiers.Overlaps([18, 164, 165]), modifiers.Overlaps([91, 92]),
+                    modifiers.Overlaps([16, 160, 161]), down && heldKey == vk);
+                if (down) heldKey = vk;
+                else if (heldKey == vk) heldKey = 0;
                 dispatcher.Post(_ => key(input), null);
             }
         }
@@ -168,7 +185,7 @@ internal sealed class KeyboardMonitor : IDisposable
     }
     public void Dispose()
     {
-        if (threadId != 0) Native.PostThreadMessageW(threadId, 0x12, 0, 0);
+        if (thread.IsAlive && threadId != 0) Native.PostThreadMessageW(threadId, 0x12, 0, 0);
         thread.Join(TimeSpan.FromSeconds(2)); ready.Dispose();
     }
 }

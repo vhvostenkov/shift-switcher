@@ -1,3 +1,4 @@
+using Shortcut = ShiftSwitcher.Core.Shortcut;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -110,8 +111,20 @@ internal sealed class SettingsView
     private readonly Panel pages = new() { Dock = DockStyle.Fill, BackColor = Palette.Background };
     private string? lastState;
 
-    internal SettingsView(Label status, bool dictionaryReady, bool undoAvailable, bool characterAvailable)
+    internal CheckBox QuickUndo { get; } = new Toggle("Быстрая отмена по Shift + Backspace");
+    internal Action<int, Shortcut>? ChangeShortcut { get; set; }
+    private readonly List<ComboBox> bindings = [];
+    private readonly Hotkeys shortcuts;
+    private readonly Label correctionHint = Text("", 9);
+    internal void RefreshKeys()
     {
+        for (var i = 0; i < bindings.Count; i++) bindings[i].SelectedItem = shortcuts[i];
+        correctionHint.Text = $"{shortcuts[0]} — исправить. Повторите для отмены.";
+    }
+
+    internal SettingsView(Label status, bool dictionaryReady, Hotkeys hotkeys)
+    {
+        shortcuts = hotkeys;
         Window = new SettingsForm
         {
             Text = Program.WindowTitle, ClientSize = new Size(940, 680), MinimumSize = new Size(860, 520),
@@ -149,22 +162,26 @@ internal sealed class SettingsView
         liveGrid.RowStyles.Add(new(SizeType.Absolute, 30)); liveGrid.RowStyles.Add(new(SizeType.Absolute, 44)); liveGrid.RowStyles.Add(new(SizeType.Percent, 100));
         state.ForeColor = Palette.Green; liveGrid.Controls.Add(state, 0, 0); language.TextAlign = ContentAlignment.MiddleRight; liveGrid.Controls.Add(language, 1, 0);
         var demo = Text("ghbdtn   →   привет", 22, true); liveGrid.Controls.Add(demo, 0, 1); liveGrid.SetColumnSpan(demo, 2);
-        liveGrid.Controls.Add(Text("Дважды Shift — исправить. Ещё раз — отменить.", 9), 0, 2);
+        liveGrid.Controls.Add(correctionHint, 0, 2);
         Pause.Dock = DockStyle.Fill; liveGrid.Controls.Add(Pause, 1, 2); live.Controls.Add(liveGrid); Add(overview, live);
         Automatic.Enabled = dictionaryReady;
         var options = new Card { Height = 208, Dock = DockStyle.Top };
         var optionRows = Grid(1); optionRows.Dock = DockStyle.Fill;
         for (int row = 0; row < 3; row++) optionRows.RowStyles.Add(new(SizeType.Percent, 100f / 3));
         optionRows.Controls.Add(Option("Автоисправление · Pro", dictionaryReady ? "После пробела. Пробный Pro — 14 дней." : "Нужны языковые словари Windows RU и EN.", Automatic));
-        optionRows.Controls.Add(Option("Исправлять до пробела", "От трёх букв. Сразу отменить — Backspace.", Early));
+        optionRows.Controls.Add(Option("Исправлять до пробела", "Знакомые начала слов от трёх букв.", Early));
         optionRows.Controls.Add(Option("Запускать вместе с Windows", "В фоне, без лишних окон при входе.", Startup));
         options.Controls.Add(optionRows); Add(overview, options);
-        var keys = new Card { Height = 118, Dock = DockStyle.Top };
+        var keys = new Card { Height = 166, Dock = DockStyle.Top };
         var keyRows = Grid(2); keyRows.Dock = DockStyle.Fill;
-        keyRows.ColumnStyles.Clear(); keyRows.ColumnStyles.Add(new(SizeType.Percent, 65)); keyRows.ColumnStyles.Add(new(SizeType.Percent, 35));
-        Shortcut(keyRows, "Слово или выделенный текст", "Shift × 2", 0);
-        Shortcut(keyRows, "Отменить исправление", undoAvailable ? "Ctrl + Alt + Z" : "Сочетание занято", 1);
-        Shortcut(keyRows, "Один символ слева от курсора", characterAvailable ? "Ctrl + Alt + ." : "Выделите символ", 2);
+        keyRows.ColumnStyles.Clear(); keyRows.ColumnStyles.Add(new(SizeType.Percent, 54)); keyRows.ColumnStyles.Add(new(SizeType.Percent, 46));
+        AddShortcut(keyRows, "Слово или выделенный текст", 0);
+        AddShortcut(keyRows, "Отменить исправление", 1);
+        AddShortcut(keyRows, "Один символ слева", 2);
+        keyRows.RowStyles.Add(new(SizeType.Percent, 25));
+        keyRows.Controls.Add(Text("Быстрая отмена · Shift + Backspace", 9), 0, 3);
+        QuickUndo.Anchor = AnchorStyles.Right; keyRows.Controls.Add(QuickUndo, 1, 3);
+        RefreshKeys();
         keys.Controls.Add(keyRows); Add(overview, keys);
         Add(overview, Text("Текст остаётся на вашем компьютере. Буфер обмена не используется.", 9), 28);
 
@@ -313,9 +330,21 @@ internal sealed class SettingsView
         grid.RowStyles.Add(new(SizeType.Absolute, 27)); grid.RowStyles.Add(new(SizeType.Absolute, 34)); grid.RowStyles.Add(new(SizeType.Percent, 100));
         grid.Controls.Add(Text(title, 12, true)); grid.Controls.Add(Text(description, 9)); grid.Controls.Add(editor); card.Controls.Add(grid); return card;
     }
-    private static void Shortcut(TableLayoutPanel rows, string action, string keys, int index)
+    private void AddShortcut(TableLayoutPanel rows, string action, int index)
     {
-        rows.RowStyles.Add(new(SizeType.Percent, 33.333f)); rows.Controls.Add(Text(action, 9), 0, index);
-        var key = Text(keys, 9, true); key.TextAlign = ContentAlignment.MiddleRight; key.ForeColor = Palette.Accent; rows.Controls.Add(key, 1, index);
+        rows.RowStyles.Add(new(SizeType.Percent, 25)); rows.Controls.Add(Text(action, 9), 0, index);
+        var picker = new ComboBox { AccessibleName = action, DropDownStyle = ComboBoxStyle.DropDownList,
+            Anchor = AnchorStyles.Left | AnchorStyles.Right, Font = new Font("Segoe UI", 9), MaxDropDownItems = 12 };
+        if (index == 0) picker.Items.Add(Shortcut.DoubleShift);
+        else picker.Items.Add(default(Shortcut));
+        foreach (var modifier in Shortcut.Chords)
+            foreach (var key in Shortcut.Keys) picker.Items.Add(new Shortcut(key, modifier));
+        picker.SelectionChangeCommitted += (_, _) =>
+        {
+            if (picker.SelectedItem is Shortcut selected) ChangeShortcut?.Invoke(index, selected);
+            RefreshKeys();
+        };
+        bindings.Add(picker);
+        rows.Controls.Add(picker, 1, index);
     }
 }

@@ -81,7 +81,9 @@ internal sealed class SwitcherContext : ApplicationContext
     private readonly Settings settings = Settings.Load();
     private readonly LicenseClient license = CreateLicenseClient();
     private readonly Engine engine;
-    private readonly KeyboardMonitor keyboard;
+    private KeyboardMonitor keyboard;
+    private readonly WindowsFormsSynchronizationContext dispatcher = new();
+    private long nextRetry;
     private readonly Hotkeys hotkeys;
     private readonly NotifyIcon tray;
     private readonly Updater updater;
@@ -106,12 +108,10 @@ internal sealed class SwitcherContext : ApplicationContext
 
     internal SwitcherContext(bool background, string? failedVersion)
     {
-        engine = new(settings, () => license.HasPro);
         hotkeys = new();
-        var dispatcher = new WindowsFormsSynchronizationContext();
+        engine = new(settings, () => license.HasPro, hotkeys);
         keyboard = new(engine.OnKey, engine.Cancel, dispatcher);
-        if (!keyboard.Connected) hotkeys.Dispose();
-        engine.UndoShortcutAvailable = hotkeys.UndoAvailable; engine.CharacterShortcutAvailable = hotkeys.CharacterAvailable;
+        if (keyboard.Connected) RegisterShortcuts();
         window = MakeWindow();
         license.Changed += () => { if (!exiting) { engine.Cancel(); UpdateIndicator(); } };
         _ = window.Handle; // Keep a discoverable window even for --background startup.
@@ -143,13 +143,37 @@ internal sealed class SwitcherContext : ApplicationContext
         menu.Items.Add("Выйти", null, (_, _) => ExitThread());
         tray = new NotifyIcon { Visible = true, ContextMenuStrip = menu, Text = "Shift Switcher · Windows" };
         tray.DoubleClick += (_, _) => { window.Show(); window.Activate(); };
-        indicator.Tick += (_, _) => { UpdateIndicator(); _ = license.RenewIfNeededAsync(); }; indicator.Start(); UpdateIndicator();
-        status.Text = keyboard.Connected ? "Готов к работе · двойной Shift" : "Не удалось подключить монитор клавиатуры";
+        indicator.Tick += (_, _) => { RecoverKeyboard(); UpdateIndicator(); _ = license.RenewIfNeededAsync(); }; indicator.Start(); UpdateIndicator();
+        status.Text = !keyboard.Connected ? "Не удалось подключить монитор клавиатуры" :
+            settings.Shortcuts.Where((key, index) => hotkeys[index] != key).Any() ? "Сочетание занято. Проверьте раздел «Клавиши»." : "Готов к работе · " + hotkeys[0];
         if (!background) window.Show();
+    }
+    private void RegisterShortcuts()
+    {
+        for (var i = 0; i < 3; i++) hotkeys.Bind(i, settings.Shortcuts[i]);
+    }
+    private void RecoverKeyboard()
+    {
+        if (exiting || !keyboard.Stopped || Environment.TickCount64 < nextRetry) return;
+        nextRetry = Environment.TickCount64 + 5000;
+        engine.Cancel(); keyboard.Dispose();
+        keyboard = new(engine.OnKey, engine.Cancel, dispatcher);
+        if (keyboard.Connected) { RegisterShortcuts(); view?.RefreshKeys(); }
     }
     private Form MakeWindow()
     {
-        view = new SettingsView(status, engine.DictionaryReady, hotkeys.UndoAvailable, hotkeys.CharacterAvailable);
+        view = new SettingsView(status, engine.DictionaryReady, hotkeys);
+        view.QuickUndo.Checked = settings.QuickUndo;
+        view.QuickUndo.CheckedChanged += (_, _) => { settings.QuickUndo = view.QuickUndo.Checked; engine.Cancel(); SaveSettings(); };
+        view.ChangeShortcut = (index, value) =>
+        {
+            if (!keyboard.Connected || !hotkeys.Bind(index, value))
+            {
+                status.Text = "Сочетание недоступно. Прежняя настройка сохранена."; return;
+            }
+            settings.Shortcuts[index] = value;
+            engine.Cancel(); SaveSettings();
+        };
         var form = view.Window;
         var automatic = view.Automatic;
         automatic.Checked = settings.Automatic && engine.DictionaryReady;

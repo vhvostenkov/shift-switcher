@@ -1,3 +1,4 @@
+using Shortcut = ShiftSwitcher.Core.Shortcut;
 using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
@@ -7,6 +8,8 @@ namespace ShiftSwitcher.Windows;
 
 internal sealed class Settings
 {
+    public bool QuickUndo { get; set; } = true;
+    public Shortcut[] Shortcuts { get; set; } = [Shortcut.DoubleShift, Shortcut.Undo, Shortcut.Character];
     public bool AutomaticUpdates { get; set; } = true;
     internal static readonly string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VHVost", "ShiftSwitcher", "settings.json");
     public bool Automatic { get; set; }
@@ -20,6 +23,8 @@ internal sealed class Settings
         try
         {
             var value = JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new();
+            if (value.Shortcuts is not { Length: 3 } || value.Shortcuts.Where((key, index) => !key.Valid(index)).Any())
+                value.Shortcuts = new Settings().Shortcuts;
             value.KnownWords ??= []; value.IgnoredWords ??= []; return value;
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return new(); }
@@ -63,13 +68,12 @@ internal sealed class Engine : IDisposable
     private static readonly HashSet<string> ManualOnly = new(StringComparer.OrdinalIgnoreCase) { "cmd", "powershell", "pwsh", "windowsterminal", "code", "devenv", "rider64", "idea64", "mintty" };
     internal bool Paused { get; private set; }
     internal bool DictionaryReady => spelling.Ready;
-    internal bool UndoShortcutAvailable { get; set; }
-    internal bool CharacterShortcutAvailable { get; set; }
+    private readonly Hotkeys hotkeys;
     internal event Action<string>? Status;
 
-    internal Engine(Settings settings, Func<bool> hasPro)
+    internal Engine(Settings settings, Func<bool> hasPro, Hotkeys hotkeys)
     {
-        this.settings = settings; this.hasPro = hasPro;
+        this.settings = settings; this.hasPro = hasPro; this.hotkeys = hotkeys;
         idle.Tick += (_, _) => Idle();
         commandTimer.Tick += (_, _) => RunCommand();
     }
@@ -91,19 +95,24 @@ internal sealed class Engine : IDisposable
         var modifiers = input.Control || input.Alt || input.Windows;
         if (input.Key is 16 or 160 or 161)
         {
-            if (detector.Shift(input.Key, input.Down, input.Time, modifiers))
+            if (hotkeys[0] == Shortcut.DoubleShift && detector.Shift(input.Key, input.Down, input.Time, modifiers))
             { generation++; idle.Stop(); pending = null; ScheduleCommand(() => Correct(false)); }
             return;
         }
         if (!input.Down) return;
         detector.OtherKey(); generation++; idle.Stop(); settled = null; deleting = null;
-        if (UndoShortcutAvailable && input.Control && input.Alt && !input.Windows && input.Key == 90) { ScheduleCommand(Undo); pending = null; return; }
-        if (CharacterShortcutAvailable && input.Control && input.Alt && !input.Windows && input.Key == 190) { ScheduleCommand(() => Correct(false, true)); pending = null; return; }
-        if (modifiers || !settings.Automatic || !hasPro() || !spelling.Ready) { pending = null; return; }
-        if (input.Key == 8 && edit is { } last && last.Generation == generation - 1 &&
-            Environment.TickCount64 <= backspaceUntil && !Native.ModifiersDown())
+        for (var i = 0; i < 3; i++)
         {
-            pending = last.Target; deleting = last; attempts = 5; idle.Interval = 35; idle.Start();
+            if (!hotkeys[i].Matches(input.Key, input.Control, input.Alt, input.Shift, input.Windows)) continue;
+            pending = null;
+            if (!input.Repeated) ScheduleCommand(i switch { 0 => () => Correct(false), 1 => Undo, _ => () => Correct(false, true) });
+            return;
+        }
+        if (modifiers || !settings.Automatic || !hasPro() || !spelling.Ready) { pending = null; return; }
+        if (Shortcut.QuickUndo(settings.QuickUndo, input.Key, input.Shift, modifiers, input.Repeated) && edit is { } last && last.Generation == generation - 1 &&
+            Environment.TickCount64 <= backspaceUntil)
+        {
+            pending = last.Target; deleting = last; attempts = 14; idle.Interval = 35; idle.Start();
             return;
         }
         afterSpace = input.Key == 32;
@@ -139,7 +148,13 @@ internal sealed class Engine : IDisposable
     private void Idle()
     {
         idle.Stop();
-        if (Paused || !settings.Automatic || !hasPro() || pending is null || Native.ModifiersDown()) return;
+        if (Paused || !settings.Automatic || !hasPro() || pending is null) return;
+        if (Native.ModifiersDown())
+        {
+            if (deleting is not null && --attempts > 0) idle.Start();
+            else { pending = null; deleting = null; }
+            return;
+        }
         var current = TextFields.Read(pending);
         if (current is not null && current.Selection.Length != 0) { pending = null; return; }
         if (deleting is { } previous)
@@ -227,7 +242,7 @@ internal sealed class Engine : IDisposable
             { settings.KnownWords.Add(after.ToLowerInvariant()); TrySave(); }
         }
         Report(Native.SwitchLayout(target.Window, destination)
-            ? "Исправлено · отмена ⇧⇧ или Ctrl+Alt+Z" : "Текст исправлен, но Windows не сменила раскладку");
+            ? $"Исправлено · отмена {hotkeys[0]}" : "Текст исправлен, но Windows не сменила раскладку");
     }
     private void TrySave() { try { settings.Save(); } catch (IOException) { Report("Не удалось сохранить настройки"); } catch (UnauthorizedAccessException) { Report("Нет доступа к файлу настроек"); } }
     private void Undo()
