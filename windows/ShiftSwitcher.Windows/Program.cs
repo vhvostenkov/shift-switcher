@@ -29,6 +29,7 @@ internal static class Program
                 MessageBox.Show("Shift Switcher уже работает. Откройте его значок в трее.");
             return;
         }
+        if (Updater.TryInstallAtStartup(args)) return;
         ApplicationConfiguration.Initialize();
         var failedUpdate = Array.IndexOf(args, "--update-failed");
         var failedVersion = failedUpdate >= 0 && args.Length > failedUpdate + 1 ? args[failedUpdate + 1] : null;
@@ -80,7 +81,9 @@ internal sealed class SwitcherContext : ApplicationContext
     private readonly Settings settings = Settings.Load();
     private readonly LicenseClient license = CreateLicenseClient();
     private readonly Engine engine;
-    private readonly KeyboardMonitor keyboard;
+    private KeyboardMonitor keyboard;
+    private readonly WindowsFormsSynchronizationContext dispatcher = new();
+    private long nextRetry;
     private readonly Hotkeys hotkeys;
     private readonly NotifyIcon tray;
     private readonly Updater updater;
@@ -105,12 +108,10 @@ internal sealed class SwitcherContext : ApplicationContext
 
     internal SwitcherContext(bool background, string? failedVersion)
     {
-        engine = new(settings, () => license.HasPro);
         hotkeys = new();
-        var dispatcher = new WindowsFormsSynchronizationContext();
+        engine = new(settings, () => license.HasPro, hotkeys);
         keyboard = new(engine.OnKey, engine.Cancel, dispatcher);
-        if (!keyboard.Connected) hotkeys.Dispose();
-        engine.UndoShortcutAvailable = hotkeys.UndoAvailable; engine.CharacterShortcutAvailable = hotkeys.CharacterAvailable;
+        if (keyboard.Connected) RegisterShortcuts();
         window = MakeWindow();
         license.Changed += () => { if (!exiting) { engine.Cancel(); UpdateIndicator(); } };
         _ = window.Handle; // Keep a discoverable window even for --background startup.
@@ -121,13 +122,17 @@ internal sealed class SwitcherContext : ApplicationContext
         autoMenu.Click += (_, _) => SetAutomatic(autoMenu.Checked);
         pauseMenu.Click += (_, _) => { engine.Pause(); UpdateIndicator(); };
         menu.Items.Add(autoMenu); menu.Items.Add(pauseMenu); menu.Items.Add(new ToolStripSeparator());
+        var restartUpdate = new ToolStripMenuItem("Перезапустить и обновить") { Visible = Updater.HasPending };
         updater = new Updater(settings.AutomaticUpdates, failedVersion)
         {
             Status = text => { status.Text = text; },
-            CanRestart = () => !window.Visible && !license.Busy,
-            ReadyToExit = ExitThread
+            CanRestart = () => !license.Busy,
+            ReadyToExit = ExitThread,
+            PendingChanged = value => restartUpdate.Visible = value
         };
         menu.Items.Add("Проверить обновления…", null, async (_, _) => await updater.CheckAsync(true));
+        restartUpdate.Click += async (_, _) => await updater.RestartAsync();
+        menu.Items.Add(restartUpdate);
         var automaticUpdates = new ToolStripMenuItem("Автоматические обновления") { Checked = settings.AutomaticUpdates, CheckOnClick = true };
         automaticUpdates.Click += (_, _) =>
         {
@@ -138,23 +143,53 @@ internal sealed class SwitcherContext : ApplicationContext
         menu.Items.Add("Выйти", null, (_, _) => ExitThread());
         tray = new NotifyIcon { Visible = true, ContextMenuStrip = menu, Text = "Shift Switcher · Windows" };
         tray.DoubleClick += (_, _) => { window.Show(); window.Activate(); };
-        indicator.Tick += (_, _) => { UpdateIndicator(); _ = license.RenewIfNeededAsync(); }; indicator.Start(); UpdateIndicator();
-        status.Text = keyboard.Connected ? "Готов к работе · двойной Shift" : "Не удалось подключить монитор клавиатуры";
+        indicator.Tick += (_, _) => { RecoverKeyboard(); UpdateIndicator(); _ = license.RenewIfNeededAsync(); }; indicator.Start(); UpdateIndicator();
+        status.Text = !keyboard.Connected ? "Не удалось подключить монитор клавиатуры" :
+            settings.Shortcuts.Where((key, index) => hotkeys[index] != key).Any() ? "Сочетание занято. Проверьте раздел «Клавиши»." : "Готов к работе · " + hotkeys[0];
         if (!background) window.Show();
+    }
+    private void RegisterShortcuts()
+    {
+        for (var i = 0; i < 3; i++) hotkeys.Bind(i, settings.Shortcuts[i]);
+    }
+    private void RecoverKeyboard()
+    {
+        if (exiting || !keyboard.Stopped || Environment.TickCount64 < nextRetry) return;
+        nextRetry = Environment.TickCount64 + 5000;
+        engine.Cancel(); keyboard.Dispose();
+        keyboard = new(engine.OnKey, engine.Cancel, dispatcher);
+        if (keyboard.Connected) { RegisterShortcuts(); view?.RefreshKeys(); }
     }
     private Form MakeWindow()
     {
-        view = new SettingsView(status, engine.DictionaryReady, hotkeys.UndoAvailable, hotkeys.CharacterAvailable);
+        view = new SettingsView(status, engine.DictionaryReady, hotkeys);
+        view.QuickUndo.Checked = settings.QuickUndo;
+        view.QuickUndo.CheckedChanged += (_, _) => { settings.QuickUndo = view.QuickUndo.Checked; engine.Cancel(); SaveSettings(); };
+        view.ChangeShortcut = (index, value) =>
+        {
+            if (!keyboard.Connected || !hotkeys.Bind(index, value))
+            {
+                status.Text = "Сочетание недоступно. Прежняя настройка сохранена."; return;
+            }
+            settings.Shortcuts[index] = value;
+            engine.Cancel(); SaveSettings();
+        };
         var form = view.Window;
         var automatic = view.Automatic;
         automatic.Checked = settings.Automatic && engine.DictionaryReady;
         automaticCheck = automatic;
         automatic.CheckedChanged += (_, _) => { if (!syncingAutomatic) SetAutomatic(automatic.Checked); };
+        view.Early.Checked = settings.CorrectWhileTyping;
+        view.Early.CheckedChanged += (_, _) =>
+        {
+            settings.CorrectWhileTyping = view.Early.Checked;
+            engine.Cancel(); SaveSettings();
+        };
         var startup = view.Startup;
         var executable = Environment.ProcessPath;
         startup.Enabled = executable is not null && Path.GetFileNameWithoutExtension(executable).Equals("ShiftSwitcher", StringComparison.OrdinalIgnoreCase);
         using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-            startup.Checked = run?.GetValue("VHVost.ShiftSwitcher") as string == $"\"{executable}\" --background";
+            startup.Checked = string.Equals(run?.GetValue("VHVost.ShiftSwitcher") as string, $"\"{executable}\" --background", StringComparison.OrdinalIgnoreCase);
         startup.CheckedChanged += (_, _) =>
         {
             try
@@ -191,6 +226,7 @@ internal sealed class SwitcherContext : ApplicationContext
             if (!exiting) UpdateIndicator();
         };
         view.ReleaseLicense.Click += async (_, _) => { await license.ReleaseAsync(); if (!exiting) UpdateIndicator(); };
+        view.AccountLicense.Click += (_, _) => Process.Start(new ProcessStartInfo("https://vhvost.com/shift-switcher/benefits.html") { UseShellExecute = true });
         view.BuyLicense.Click += (_, _) => Process.Start(new ProcessStartInfo("https://vhvost.com/pay/?product=shift-switcher-pro-v1") { UseShellExecute = true });
         form.FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; form.Hide(); } };
         return form;
@@ -220,6 +256,7 @@ internal sealed class SwitcherContext : ApplicationContext
             if (automaticCheck is not null) { automaticCheck.Enabled = autoMenu.Enabled; automaticCheck.Checked = automatic; }
         }
         finally { syncingAutomatic = false; }
+        if (view is not null) view.Early.Enabled = automatic;
         view?.SetLicense(license.Status, license.Message, license.HasPro, license.Ready, license.Busy, license.HasLicenseData, license.Device, license.Environment);
         var state = !keyboard.Connected ? "!" : engine.Paused ? "P" : automatic ? "A" : "M";
         tray.Text = $"Shift Switcher · {language} · {(engine.Paused ? "Пауза" : automatic ? "Авто" : "Вручную")}";

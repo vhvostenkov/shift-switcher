@@ -100,16 +100,40 @@ public sealed class DoubleShift
 
 public static class AutomaticCorrection
 {
+    private static readonly HashSet<string> Prefixes = LoadPrefixes();
+    private static HashSet<string> LoadPrefixes()
+    {
+        using var reader = new StreamReader(typeof(AutomaticCorrection).Assembly.GetManifestResourceStream("ShiftSwitcher.TypingWords")!);
+        var prefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var word in reader.ReadToEnd().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            for (var n = 3; n <= word.Length; n++) prefixes.Add(word[..n]);
+        return prefixes;
+    }
+
+    public static bool SpaceDelivered(string value, int caret) =>
+        caret > 0 && caret <= value.Length && value[caret - 1] is ' ' or '\u00a0';
+
+    public static TextSpan? BackspaceRange(string expected, TextSpan edit, int caret, string current, TextSpan selection)
+    {
+        if (caret != expected.Length || edit.Length < 2 || caret < 1 ||
+            selection != new TextSpan(caret - 1, 0) || current != expected[..^1]) return null;
+        if (edit.End == caret && char.IsLetter(expected[^1])) return new(edit.Start, edit.Length - 1);
+        return edit.End == caret - 1 && SpaceDelivered(expected, caret) ? edit : null;
+    }
+
     public sealed record Plan(TextSpan Range, string Text);
     private sealed record Word(TextSpan Range, string Before, string After, string Source, bool SourceValid, bool TargetValid)
     { public string Target => Source == "ru" ? "en" : "ru"; }
 
     public static Plan? GetPlan(string value, int caret, Func<string, string, bool> valid,
-        Func<string, bool>? ignored = null, int minimumLocation = 0)
+        Func<string, bool>? ignored = null, int minimumLocation = 0, string? typingLanguage = null,
+        bool onlyLast = false, Func<string, bool>? protectedPrefix = null)
     {
         if (caret <= 0 || caret > value.Length) return null;
         var boundary = caret - 1;
-        while (boundary >= 0 && !char.IsWhiteSpace(value[boundary])) boundary--;
+        var includeLast = typingLanguage is not null && caret == value.Length && (char.IsLetter(value[^1]) || value[^1] == ',');
+        if (onlyLast && !includeLast) return null;
+        if (!includeLast) while (boundary >= 0 && !char.IsWhiteSpace(value[boundary])) boundary--;
         if (boundary < 0) return null;
         var completed = value[..(boundary + 1)];
         var lineStart = completed.LastIndexOf('\n') + 1;
@@ -118,7 +142,12 @@ public static class AutomaticCorrection
         foreach (var match in Regex.Matches(completed[start..], @"\S+").Cast<Match>().TakeLast(12))
         {
             if (match.Index == 0 && start > lineStart) continue;
-            var token = match.Value;
+            var location = start + match.Index;
+            if (onlyLast && location + match.Length != caret) continue;
+            if (ignored?.Invoke(match.Value) == true) continue;
+            var token = match.Value.TrimStart('(', '«', '“', '„', '"');
+            location += match.Length - token.Length;
+            if (token.EndsWith(':')) token = token[..^1];
             if (Layout.IsIdentifier(token) || (token.Length > 1 && token.Any(char.IsLetter) && token == token.ToUpperInvariant())) continue;
             while (token.Length > 0)
             {
@@ -127,9 +156,13 @@ public static class AutomaticCorrection
                 var target = source == "ru" ? "en" : "ru";
                 if (ignored?.Invoke(token) == true || ignored?.Invoke(after) == true) break;
                 var sourceValid = valid(token, source);
-                var targetValid = after.Length > 0 && after.All(char.IsLetter) && valid(after, target);
+                var active = includeLast && location + token.Length == caret;
+                if (active && (protectedPrefix?.Invoke(token) == true || protectedPrefix?.Invoke(after) == true)) break;
+                var strong = active && !sourceValid && Prefixes.Contains(after) && !Prefixes.Contains(token);
+                var targetValid = after.Length > 0 && after.All(char.IsLetter) &&
+                    (strong || ((!active || token.Length >= 5) && valid(after, target)));
                 if (token.All(char.IsLetter) || targetValid)
-                { words.Add(new(new(start + match.Index, token.Length), token, after, source, sourceValid, targetValid)); break; }
+                { words.Add(new(new(location, token.Length), token, after, source, sourceValid, targetValid)); break; }
                 if (!".,;:!?…\"»”)}".Contains(token[^1])) break;
                 token = token[..^1];
             }
@@ -143,6 +176,10 @@ public static class AutomaticCorrection
         var edits = words.Where(word =>
         {
             if (word.Range.Start < minimumLocation || word.Before == word.After || !word.TargetValid) return false;
+            if (includeLast && word.Range.End == caret &&
+                (word.Source != typingLanguage || word.Before.Length < 3 ||
+                 !word.Before.All(c => word.Source == "ru" ? Layout.IsRussian(c) : char.IsAsciiLetter(c) || c == ','))) return false;
+            if (word.Before.Equals("вф", StringComparison.OrdinalIgnoreCase)) return false;
             if (word.Before.Length >= 2) return !word.SourceValid;
             var singles = word.Target == "ru" ? "авикосуя" : "ia";
             if (!singles.Contains(word.After.ToLowerInvariant())) return false;

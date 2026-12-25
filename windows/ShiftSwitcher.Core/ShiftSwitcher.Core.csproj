@@ -4,4 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../Assets/typing-words.txt" LogicalName="ShiftSwitcher.TypingWords" />
+  </ItemGroup>
 </Project>

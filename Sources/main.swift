@@ -41,6 +41,8 @@ final class App: NSObject, NSApplicationDelegate {
     let license = LicenseManager()
     let shortcutPreferences = ShortcutPreferences(defaults: .standard)
     let shortcuts = GlobalShortcuts()
+    var correctionShortcut: Shortcut { shortcuts.active[.correction] ?? .doubleShift }
+    var undoShortcut: Shortcut { shortcuts.active[.undo] ?? .disabled }
     private var shortcutGate = ShortcutGate()
     var settingsWindow: SettingsWindow?
     var acceptance: NativeAcceptance?
@@ -48,6 +50,8 @@ final class App: NSObject, NSApplicationDelegate {
     var tap: CFMachPort?
     var source: CFRunLoopSource?
     private var tapThread: Thread?
+    private var recovery: Process?
+    private var nextMonitorRetry: TimeInterval = 0
     var detector = DoubleShift()
     var autoItem: NSMenuItem!
     var pauseItem: NSMenuItem!
@@ -57,20 +61,38 @@ final class App: NSObject, NSApplicationDelegate {
     var paused = false
     var lastEdit: Edit?
     private var lastEditGeneration: Int?
+    private var backspaceUntil: TimeInterval = 0
     var autoGeneration = 0
     private var pendingAutomaticField: Field?
+    private var typingLanguage: String?
+    private var pendingBoundary = false
     var automaticDiagnostic = "idle"
     var keyboardSpaceCount = 0
     var tapRestartCount = 0
     private var automaticUndoPrefix: Field?
     @MainActor private lazy var updater = MacUpdater()
-    private var checkUpdateItem: NSMenuItem!
+    private var restartUpdateItem: NSMenuItem!
     private var automaticUpdateItem: NSMenuItem!
+    private var startupComplete = false
     private var keyboardConflict = false
     private let diagnostics = ProcessInfo.processInfo.environment["SHIFT_SWITCHER_DIAGNOSTICS"] == "1"
     let excluded = Set(["com.apple.Terminal", "com.googlecode.iterm2", "com.microsoft.VSCode", "dev.zed.Zed", "com.jetbrains.intellij", "com.jetbrains.pycharm", "com.apple.dt.Xcode", "com.agilebits.onepassword7", "com.1password.1password", "com.apple.Passwords"])
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
+    @MainActor func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        let unattendedTest = args.contains("--native-acceptance") || args.contains { $0.hasPrefix("--compatibility-acceptance=") }
+        if !unattendedTest, !args.contains("--updated-from"), !args.contains("--skip-staged-update"),
+           Bundle.main.bundleIdentifier == UpdateRelease.bundleID, updater.automatic, updater.hasPending {
+            let background = args.contains("--background") ||
+                NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem))?.booleanValue == true
+            Task { @MainActor in
+                if !(await updater.installSavedUpdate(background: background)) { finishStartup() }
+            }
+        } else { finishStartup() }
+    }
+
+    @MainActor private func finishStartup() {
+        startupComplete = true
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(updateIndicator), name: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil)
         updateIndicator()
@@ -82,19 +104,19 @@ final class App: NSObject, NSApplicationDelegate {
         autoItem = item("Автоисправление RU ↔ EN · Pro", #selector(toggleAuto), menu)
         autoItem.state = autoEnabled && license.hasPro ? .on : .off
         pauseItem = item("Пауза", #selector(togglePause), menu)
-        _ = item("Исправить символ слева от курсора · ⌃⌥.", #selector(correctCharacter), menu)
+        _ = item("Исправить символ слева от курсора", #selector(correctCharacter), menu)
         _ = item("Отменить последнее исправление", #selector(undo), menu)
         menu.addItem(.separator())
         _ = item("Разрешить управление текстом…", #selector(permissions), menu)
         _ = item("Подключить клавиатуру повторно", #selector(connect), menu)
         _ = item("Как пользоваться…", #selector(help), menu)
         if Bundle.main.bundleIdentifier == UpdateRelease.bundleID {
-            checkUpdateItem = item("Проверить обновления…", #selector(checkUpdates), menu)
+            _ = item("Проверить обновления…", #selector(checkUpdates), menu)
+            restartUpdateItem = item("Перезапустить и обновить", #selector(restartForUpdate), menu)
+            restartUpdateItem.isHidden = true
             automaticUpdateItem = item("Автоматически проверять обновления", #selector(toggleUpdateChecks), menu)
             automaticUpdateItem.state = updater.automatic ? .on : .off
-            updater.onAvailable = { [weak self] version in
-                self?.checkUpdateItem.title = "Доступно обновление \(version)…"
-            }
+            updater.onAvailable = { [weak self] ready in self?.restartUpdateItem.isHidden = !ready }
             updater.start()
         }
         menu.addItem(.separator())
@@ -105,6 +127,7 @@ final class App: NSObject, NSApplicationDelegate {
         checkKeyboardConflict()
         license.renewIfNeeded()
         licenseTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            self?.recoverKeyboardMonitor()
             self?.updateIndicator(); self?.license.renewIfNeeded()
         }
         shortcuts.perform = { [weak self] action in
@@ -116,18 +139,27 @@ final class App: NSObject, NSApplicationDelegate {
             else if action == 2 { self.undo() }
             else if action == 3 { self.correct(automatic: false, character: true) }
         }
-        if !shortcuts.setCharacterCorrection() { report("⌃⌥. занято: исправление символа доступно в меню") }
-        if !shortcuts.setCorrection(shortcutPreferences.correction) {
-            shortcutPreferences.correction = .doubleShift
-            report("Горячая клавиша занята — используйте двойной Shift")
-        }
-        if !shortcuts.setUndo(shortcutPreferences.keyboardUndo) {
-            shortcutPreferences.keyboardUndo = false
-            report("Клавиша отмены занята — отмена доступна в меню")
+        for action in ShortcutAction.allCases {
+            let requested = shortcutPreferences[action]
+            if !shortcuts.bind(action, to: requested) {
+                let fallback: Shortcut = action == .character ? .disabled : action.standard
+                _ = shortcuts.bind(action, to: fallback)
+                report("\(requested.title) занято. Проверьте раздел «Клавиши».")
+            }
         }
         fputs("accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess())\n", stderr)
         connect()
         finishMacUpdate(CommandLine.arguments)
+        if Bundle.main.bundleIdentifier == UpdateRelease.bundleID,
+           !CommandLine.arguments.contains(where: { $0.contains("-acceptance") }) {
+            // A second crash during startup must not start a relaunch loop.
+            let delay: TimeInterval = CommandLine.arguments.contains("--recovered") ? 60 : 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.watchForCrash() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resumeMonitoring),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resumeMonitoring),
+            name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--compatibility-acceptance=") }) {
             let target = String(argument.dropFirst("--compatibility-acceptance=".count))
             acceptance = NativeAcceptance(app: self, target: target)
@@ -139,12 +171,33 @@ final class App: NSObject, NSApplicationDelegate {
             showSettings()
         }
     }
+    private func watchForCrash() {
+        guard recovery == nil else { return }
+        let helper = Process()
+        helper.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ShiftRecovery")
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        do { try helper.run(); recovery = helper }
+        catch { report("Не удалось включить восстановление после сбоя") }
+    }
+
+    @objc private func resumeMonitoring() {
+        detector.reset(); autoGeneration += 1; pendingAutomaticField = nil
+        nextMonitorRetry = 0
+        recoverKeyboardMonitor()
+        updateIndicator()
+    }
+
     @objc func showSettings() {
         if settingsWindow == nil { settingsWindow = SettingsWindow(app: self) }
         settingsWindow?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showSettings(); return true }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if startupComplete { showSettings() }
+        return true
+    }
     func item(_ title: String, _ action: Selector, _ menu: NSMenu) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self; menu.addItem(item); return item
@@ -174,18 +227,52 @@ final class App: NSObject, NSApplicationDelegate {
             let languages = Unmanaged<CFArray>.fromOpaque(property).takeUnretainedValue() as! [String]
             layout = languages.first?.uppercased() ?? "—"
         }
-        let permitted = AXIsProcessTrusted() && CGPreflightListenEventAccess()
-        let state = keyboardConflict ? "Конфликт: завершите Lang Switcher" : (!permitted ? "Нужны разрешения macOS" : (paused ? "Пауза" : (automatic ? "Автоисправление включено" : (license.hasPro ? "Ручное исправление" : "Free · ручное исправление"))))
+        let access = AXIsProcessTrusted(), keyboard = CGPreflightListenEventAccess()
+        let permitted = access && keyboard
+        let missing = !access && !keyboard ? "Нужны оба разрешения macOS" :
+            (!access ? "Нужен Универсальный доступ" : "Нужен Мониторинг ввода")
+        let state = keyboardConflict ? "Конфликт: завершите Lang Switcher" : (!permitted ? missing : (!monitorActive ? "Подключаю клавиатуру…" : (paused ? "Пауза" : (automatic ? "Автоисправление включено" : (license.hasPro ? "Ручное исправление" : "Free · ручное исправление")))))
         autoItem?.state = automatic ? .on : .off
         autoItem?.isEnabled = license.hasPro
         status.button?.title = "⇧⇧ \(layout)"
-        status.button?.image = NSImage(systemSymbolName: (!permitted || keyboardConflict) ? "exclamationmark.circle" : (paused ? "pause.circle" : (automatic ? "bolt.circle.fill" : "hand.point.up")), accessibilityDescription: state)
+        status.button?.image = NSImage(systemSymbolName: (!permitted || !monitorActive || keyboardConflict) ? "exclamationmark.circle" : (paused ? "pause.circle" : (automatic ? "bolt.circle.fill" : "hand.point.up")), accessibilityDescription: state)
         status.button?.imagePosition = .imageLeading
         status.button?.toolTip = "Shift Switcher · \(layout) · \(state)\nНажмите, чтобы открыть настройки и отмену"
         status.button?.setAccessibilityLabel("Shift Switcher, \(layout), \(state)")
     }
+    var monitorActive: Bool {
+        guard let tap, CFMachPortIsValid(tap) else { return false }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
+
+    private func recoverKeyboardMonitor() {
+        guard !monitorActive, CGPreflightListenEventAccess(), !IsSecureEventInputEnabled() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= nextMonitorRetry else { return }
+        nextMonitorRetry = now + 5
+        connectMonitor(quiet: true)
+    }
+
     @objc func connect() {
-        guard tap == nil else { return }
+        connectMonitor(quiet: false)
+    }
+
+    private func connectMonitor(quiet: Bool) {
+        if let tap {
+            detector.reset()
+            pendingAutomaticField = nil
+            autoGeneration += 1
+            if CFMachPortIsValid(tap) {
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                    tapRestartCount += 1
+                }
+                return
+            }
+            if let source { CFRunLoopSourceInvalidate(source) }
+            source = nil
+            self.tap = nil
+        }
         let mask = (CGEventMask(1) << CGEventType.flagsChanged.rawValue) | (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, context in
             guard let context = context else { return Unmanaged.passUnretained(event) }
@@ -197,7 +284,10 @@ final class App: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { app.handle(type, copy) }
             return Unmanaged.passUnretained(event)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        guard let tap = tap else { report("Нужен доступ: Мониторинг ввода", failure: true); return }
+        guard let tap = tap else {
+            if !quiet { report("Нужен доступ: Мониторинг ввода", failure: true) }
+            return
+        }
         source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         let source = self.source
         tapThread = Thread {
@@ -208,15 +298,17 @@ final class App: NSObject, NSApplicationDelegate {
         }
         tapThread?.name = "Shift Switcher keyboard monitor"
         tapThread?.start()
-        report(AXIsProcessTrusted() ? "Готово — \(shortcutPreferences.correction.title)" : "Нужен доступ: Универсальный доступ")
+        report(AXIsProcessTrusted() ? "Готово — \(correctionShortcut.title)" : "Нужен доступ: Универсальный доступ")
     }
     func handle(_ type: CGEventType, _ event: CGEvent) {
         guard event.getIntegerValueField(.eventSourceUserData) != 0x535357 else { return }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            tapRestartCount += 1; detector.reset(); autoGeneration += 1
+            tapRestartCount += 1; detector.reset(); autoGeneration += 1; pendingAutomaticField = nil
             if let tap = tap { CGEvent.tapEnable(tap: tap, enable: true) }; return
         }
-        guard !paused, !IsSecureEventInputEnabled() else { detector.reset(); autoGeneration += 1; return }
+        guard !paused, !IsSecureEventInputEnabled() else {
+            detector.reset(); pendingAutomaticField = nil; autoGeneration += 1; return
+        }
         if type == .leftMouseDown { detector.reset(); autoGeneration += 1; pendingAutomaticField = nil; return }
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
         let modifiers = event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn])
@@ -226,11 +318,14 @@ final class App: NSObject, NSApplicationDelegate {
                 // Device-specific flags distinguish left/right releases when both are held.
                 let deviceMask: UInt64 = code == 56 ? 0x00000002 : 0x00000004
                 let down = event.flags.rawValue & deviceMask != 0
-                if detector.shift(code: code, down: down, time: time, otherModifiers: !modifiers.isEmpty), shortcutPreferences.correction == .doubleShift {
+                if detector.shift(code: code, down: down, time: time, otherModifiers: !modifiers.isEmpty), correctionShortcut == .doubleShift {
                     autoGeneration += 1
                     DispatchQueue.main.async { self.correct(automatic: false) }
                 }
-            } else { detector.otherKey() }
+            } else {
+                detector.otherKey()
+                if !modifiers.isEmpty { autoGeneration += 1; pendingAutomaticField = nil }
+            }
         } else if type == .keyDown {
             detector.otherKey(); autoGeneration += 1
             if code == 49 { keyboardSpaceCount += 1; automaticDiagnostic = "space-observed" }
@@ -251,29 +346,52 @@ final class App: NSObject, NSApplicationDelegate {
                 pendingAutomaticField = nil; return
             }
             let generation = autoGeneration
-            if code == 49 {
+            if code == 51, shortcutPreferences.quickUndo, event.flags.contains(.maskShift), event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               time <= backspaceUntil, let edit = lastEdit, lastEditGeneration == generation - 1 {
+                pendingAutomaticField = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
+                    self.undoAfterBackspace(edit, generation: generation)
+                }
+                return
+            }
+            guard AutomaticCorrection.continuesTyping(keyCode: code) else {
+                pendingAutomaticField = nil
+                return
+            }
+            if pendingAutomaticField == nil { pendingBoundary = false }
+            if code == 49 { pendingBoundary = true }
+            let beforeSpace = code != 49 && code != 51 && preferences.correctWhileTyping
+            typingLanguage = beforeSpace ? currentInputLanguage() : nil
+            if code == 49 || (beforeSpace && pendingAutomaticField == nil) {
                 // Capture identity only. Chrome can temporarily expose a caret
                 // beyond its older AX value while the space is being delivered.
                 // Requiring a valid value/range here loses the entire retry.
-                pendingAutomaticField = focusedElement().map {
+                let anchor = focusedElement().map {
                     Field(element: $0.element, value: "", range: NSRange(location: 0, length: 0), pid: $0.pid)
                 }
-            } else if code > 50 || [36, 48].contains(code) {
-                pendingAutomaticField = nil
+                // If AX is temporarily unavailable at the space, the last
+                // typing anchor still has to match both settled reads.
+                pendingAutomaticField = anchor ?? pendingAutomaticField
             }
             guard let field = pendingAutomaticField else { automaticDiagnostic = "missing-field-anchor"; return }
             automaticDiagnostic = "waiting-for-idle"
-            // Wait for a real typing pause. Replacing five milliseconds after
-            // space can select old text while the user is already typing ahead.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                self.settleAutomatic(field, generation: generation)
+            let afterSpace = code == 49
+            let delay = AutomaticCorrection.idleDelay(afterSpace: afterSpace, hasBoundary: pendingBoundary)
+            let due = ProcessInfo.processInfo.systemUptime + delay
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                self.settleAutomatic(field, generation: generation, afterSpace: afterSpace, due: due)
             }
         }
     }
 
-    private func settleAutomatic(_ field: Field, generation: Int, previous: Field? = nil, attempts: Int = 6) {
-        guard autoGeneration == generation, !paused, autoEnabled,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == field.pid else { return }
+    private func settleAutomatic(_ field: Field, generation: Int, afterSpace: Bool, due: TimeInterval? = nil, previous: Field? = nil, attempts: Int = 6) {
+        guard autoGeneration == generation else { return }
+        guard !paused, autoEnabled, !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == field.pid,
+              typingLanguage == nil || typingLanguage == currentInputLanguage() else {
+            pendingAutomaticField = nil
+            return
+        }
         let current = self.field()
         // A search input may publish its text and caret in separate AX updates.
         // Wait for two matching reads, without following focus to another field.
@@ -281,17 +399,21 @@ final class App: NSObject, NSApplicationDelegate {
             guard current.pid == field.pid, CFEqual(current.element, field.element), current.range.length == 0 else {
                 pendingAutomaticField = nil; automaticDiagnostic = "focus-or-selection-changed"; return
             }
-            if let previous = previous, previous.value == current.value, previous.range == current.range {
+            // Two identical stale reads can still describe the word before
+            // the space. Require its delivery before editing any earlier text.
+            if let previous, previous.value == current.value, previous.range == current.range,
+               !afterSpace || AutomaticCorrection.spaceDelivered(in: current.value, caret: current.range.location) {
                 pendingAutomaticField = nil
-                correct(automatic: true)
+                correct(automatic: true, settled: current)
                 return
             }
         }
         guard attempts > 0 else {
             pendingAutomaticField = nil; automaticDiagnostic = "AX-did-not-settle"; return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
-            self.settleAutomatic(field, generation: generation, previous: current, attempts: attempts - 1)
+        let lateness = due.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0
+        DispatchQueue.main.asyncAfter(deadline: .now() + AutomaticCorrection.nextRead(afterScheduledTime: lateness)) {
+            self.settleAutomatic(field, generation: generation, afterSpace: afterSpace, previous: current, attempts: attempts - 1)
         }
     }
 
@@ -312,13 +434,13 @@ final class App: NSObject, NSApplicationDelegate {
         return Field(element: focused.element, value: value, range: range, pid: focused.pid)
     }
     @objc func correctCharacter() { correct(automatic: false, character: true) }
-    func correct(automatic: Bool, character: Bool = false) {
+    func correct(automatic: Bool, character: Bool = false, settled: Field? = nil) {
         if automatic { automaticDiagnostic = "checking" }
         if !automatic { pendingAutomaticField = nil }
         guard !keyboardConflict else {
             if !automatic { report("Сначала завершите оригинальный Lang Switcher", failure: true) }; return
         }
-        guard !paused, let field = field() else {
+        guard !paused, let field = settled ?? field() else {
             if !automatic { report("Поле недоступно. Проверьте Универсальный доступ", failure: true) }; return
         }
         guard let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return }
@@ -351,6 +473,8 @@ final class App: NSObject, NSApplicationDelegate {
             }
             guard license.hasPro, field.range.length == 0,
                   let plan = AutomaticCorrection.plan(in: field.value, caret: field.range.location, minimumLocation: minimumLocation,
+                    typingLanguage: preferences.correctWhileTyping ? typingLanguage : nil, onlyLast: !pendingBoundary,
+                    protectedPrefix: { self.preferences.protectsPrefix($0) },
                     valid: { self.validWord($0, language: $1) }, ignored: { self.preferences.ignores($0) }) else {
                 automaticDiagnostic = "no-plan-or-protected-prefix"; return
             }
@@ -385,6 +509,7 @@ final class App: NSObject, NSApplicationDelegate {
         }
         lastEdit = Edit(element: field.element, pid: field.pid, before: before, after: after, range: newRange, originalSelection: field.range, expectedValue: expected, sourceLanguage: sourceLanguage)
         lastEditGeneration = autoGeneration
+        backspaceUntil = automatic ? ProcessInfo.processInfo.systemUptime + 2 : 0
         if !automatic {
             protectAutomaticPrefix(field, value: expected, end: NSMaxRange(newRange))
             if before.count >= 3, after.count >= 3,
@@ -398,7 +523,8 @@ final class App: NSObject, NSApplicationDelegate {
             report("Текст исправлен, но macOS не переключила раскладку", failure: true); return
         }
         if automatic { automaticDiagnostic = "corrected" }
-        report(automatic ? "Автоматически исправлено · отмена в меню ⇧⇧" : "Раскладка исправлена · повторите \(shortcutPreferences.correction.title) для обратной замены")
+        let undoHint = shortcutPreferences.quickUndo ? "⇧⌫" : (undoShortcut == .disabled ? correctionShortcut.title : undoShortcut.title)
+        report(automatic ? "Автоматически исправлено · отменить \(undoHint)" : "Раскладка исправлена · повторите \(correctionShortcut.title) для обратной замены")
     }
     private func sameField(_ field: Field) -> Field? {
         guard let current = self.field(), current.pid == field.pid, CFEqual(current.element, field.element) else { return nil }
@@ -496,6 +622,31 @@ final class App: NSObject, NSApplicationDelegate {
         }
         return false
     }
+    // The monitor is listen-only. Wait for the host to delete exactly one
+    // character, then restore only our own edit in the same field.
+    private func undoAfterBackspace(_ edit: Edit, generation: Int, retries: Int = 4) {
+        guard generation == autoGeneration, !paused, !keyboardConflict, lastEditGeneration == generation - 1,
+              let current = field(), current.pid == edit.pid, CFEqual(current.element, edit.element) else { return }
+        let caret = edit.originalSelection.location + edit.range.length - edit.before.utf16.count
+        guard let range = AutomaticCorrection.backspaceRange(expected: edit.expectedValue, edit: edit.range,
+                caret: caret, current: current.value, selection: current.range) else {
+            if retries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
+                    self.undoAfterBackspace(edit, generation: generation, retries: retries - 1)
+                }
+            }
+            return
+        }
+        guard replace(field: current, range: range, text: edit.before) else { return }
+        let end = range.location + edit.before.utf16.count
+        setSelection(current.element, NSRange(location: end, length: 0))
+        let restored = (current.value as NSString).replacingCharacters(in: range, with: edit.before)
+        protectAutomaticPrefix(current, value: restored, end: end)
+        lastEdit = nil; lastEditGeneration = nil
+        switchInput(for: edit.before, language: edit.sourceLanguage)
+        report("Автоисправление отменено")
+    }
+
     @objc func undo() {
         guard let edit = lastEdit, let current = field(), current.pid == edit.pid,
               CFEqual(current.element, edit.element), current.value == edit.expectedValue else {
@@ -527,15 +678,22 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func help() {
         let alert = NSAlert()
         alert.messageText = "Shift Switcher"
-        alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nАвтоматика проверяет до 12 завершённых слов текущей строки по пробелу и после короткой паузы. Соседние слова помогают различить одиночные буквы RU/EN; правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». После выдачи доступа перезапустите приложение.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
+        alert.informativeText = "Выделите текст и используйте \(correctionShortcut.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. После первых трёх букв она распознаёт знакомые начала слов. Повторите сочетание исправления для отмены. Отдельная клавиша отмены настраивается в разделе «Клавиши», момент срабатывания — в разделе «Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
         alert.runModal()
     }
+    @MainActor @objc func restartForUpdate() { updater.restartWithUpdate() }
     @MainActor @objc func checkUpdates() { updater.check(manual: true) }
     @MainActor @objc func toggleUpdateChecks() {
         updater.toggleAutomatic()
         automaticUpdateItem.state = updater.automatic ? .on : .off
     }
     @objc func quit() { NSApp.terminate(nil) }
+}
+// Inspect a staged bundle under its own signature without starting the
+// keyboard monitor, opening a profile or requesting new system permissions.
+if CommandLine.arguments.dropFirst().first == "--check-access" {
+    print("accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess())")
+    exit(0)
 }
 if CommandLine.arguments.dropFirst().first == "--install-update" {
     do { try applyMacUpdate(CommandLine.arguments); exit(0) }

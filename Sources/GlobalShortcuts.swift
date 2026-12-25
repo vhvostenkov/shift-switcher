@@ -4,9 +4,8 @@ import Carbon
 final class GlobalShortcuts {
     private let signature: OSType = 0x53535743 // SSWC
     private var handler: EventHandlerRef?
-    private var correctionRef: EventHotKeyRef?
-    private var undoRef: EventHotKeyRef?
-    private var characterRef: EventHotKeyRef?
+    private var refs: [ShortcutAction: EventHotKeyRef] = [:]
+    private(set) var active: [ShortcutAction: Shortcut] = [:]
     var perform: ((UInt32) -> Void)?
 
     init() {
@@ -24,33 +23,27 @@ final class GlobalShortcuts {
 
     // Register the requested binding before dropping the old one. A conflict
     // leaves the working configuration intact and is reported to the user.
-    func setCorrection(_ shortcut: CorrectionShortcut) -> Bool {
-        if shortcut == .doubleShift {
-            if let ref = correctionRef { UnregisterEventHotKey(ref) }
-            correctionRef = nil; return true
+    func bind(_ action: ShortcutAction, to shortcut: Shortcut) -> Bool {
+        guard shortcut.valid(for: action) else { return false }
+        if active[action] == shortcut { return true }
+        var replacement: EventHotKeyRef?
+        if case let .chord(modifiers, key) = shortcut {
+            guard !active.values.contains(shortcut), let code = Shortcut.keys[key], handler != nil else { return false }
+            var flags: UInt32 = 0
+            if modifiers.contains("⌃") { flags |= UInt32(controlKey) }
+            if modifiers.contains("⌥") { flags |= UInt32(optionKey) }
+            if modifiers.contains("⇧") { flags |= UInt32(shiftKey) }
+            if modifiers.contains("⌘") { flags |= UInt32(cmdKey) }
+            let id = EventHotKeyID(signature: signature, id: action.rawValue)
+            guard RegisterEventHotKey(code, flags, id, GetApplicationEventTarget(), 0, &replacement) == noErr else { return false }
         }
-        if correctionRef != nil { return true }
-        guard handler != nil else { return false }
-        return RegisterEventHotKey(UInt32(kVK_Space), UInt32(controlKey | optionKey), EventHotKeyID(signature: signature, id: 1), GetApplicationEventTarget(), 0, &correctionRef) == noErr
-    }
-    func setUndo(_ enabled: Bool) -> Bool {
-        if !enabled {
-            if let ref = undoRef { UnregisterEventHotKey(ref) }
-            undoRef = nil; return true
-        }
-        if undoRef != nil { return true }
-        guard handler != nil else { return false }
-        return RegisterEventHotKey(UInt32(kVK_ANSI_Z), UInt32(controlKey | optionKey), EventHotKeyID(signature: signature, id: 2), GetApplicationEventTarget(), 0, &undoRef) == noErr
-    }
-    func setCharacterCorrection() -> Bool {
-        if characterRef != nil { return true }
-        guard handler != nil else { return false }
-        return RegisterEventHotKey(UInt32(kVK_ANSI_Period), UInt32(controlKey | optionKey), EventHotKeyID(signature: signature, id: 3), GetApplicationEventTarget(), 0, &characterRef) == noErr
+        if let old = refs[action] { UnregisterEventHotKey(old) }
+        refs[action] = replacement
+        active[action] = shortcut
+        return true
     }
     deinit {
-        if let ref = correctionRef { UnregisterEventHotKey(ref) }
-        if let ref = undoRef { UnregisterEventHotKey(ref) }
-        if let ref = characterRef { UnregisterEventHotKey(ref) }
+        for ref in refs.values { UnregisterEventHotKey(ref) }
         if let handler = handler { RemoveEventHandler(handler) }
     }
 }

@@ -1,0 +1,29 @@
+name: Windows release checks
+on:
+  push:
+    branches: [codex/shift-staged-restart, main]
+    paths: ['windows/**', 'Assets/**', '.github/workflows/windows-release.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Core, licensing, DPAPI and standalone build
+        run: ./windows/build.ps1
+      - name: Check startup, reserved keys and restart in a fresh runner profile
+        run: ./windows/check-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/windows/win-x64/ShiftSwitcher.exe
+          if-no-files-found: error
+          retention-days: 7

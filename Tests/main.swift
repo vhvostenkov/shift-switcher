@@ -66,6 +66,10 @@ for (before, after) in [
     ("ghbdtn@example.com ", "ghbdtn@example.com "),
     ("https://ghbdtn.ru ", "https://ghbdtn.ru "),
     ("ghbdtn123 ", "ghbdtn123 "),
+    ("«ghbdtn» ", "«привет» "),
+    ("(Ghbdtn) ", "(Привет) "),
+    ("🙂 ghbdtn: ", "🙂 привет: "),
+    ("(ghbdtn@example.com) ", "(ghbdtn@example.com) "),
     ("🙂 ghbdtn ", "🙂 привет ")
 ] {
     check(automaticValue(before) == after, "context conversion: \(before)")
@@ -74,6 +78,59 @@ check(automaticValue("ghbdtn rfr ", ignored: ["ghbdtn"]) == "ghbdtn как ", "i
 check(automaticValue("ghbdtn ", ignored: ["привет"]) == "ghbdtn ", "ignored target stays unchanged")
 check(AutomaticCorrection.plan(in: "hello ", caret: 99, valid: { _,_ in false }, ignored: { _ in false }) == nil, "invalid context caret")
 
+func early(_ input: String, _ language: String?, caret: Int? = nil, ignored: Set<String> = []) -> String? {
+    AutomaticCorrection.plan(in: input, caret: caret ?? input.utf16.count, typingLanguage: language, onlyLast: true,
+        valid: { contextDictionary[$1]?.contains($0.lowercased()) == true },
+        ignored: { ignored.contains($0.lowercased()) })?.text
+}
+check(early("Ghbdtn", "en") == "Привет", "early first word")
+check(early("руддщ", "ru") == "hello", "early reverse")
+check(early("rfr ghbdtn", "en") == "привет", "early edit leaves earlier words alone")
+check(early("rfr", "en") == "как", "recognize common three-letter start")
+check(early("ghbdtn", nil) == nil, "early disabled")
+check(early("ghbdtn", "ru") == nil, "manual layout change")
+check(early("ghbdtn", "en", ignored: ["привет"]) == nil, "early target exception")
+check(early("ghbdtn.ru", "en", caret: 6) == nil, "editing inside existing token")
+check(early("GHBDTN", "en") == nil, "uppercase identifier")
+check(early("ghbdtn-100", "en") == nil, "model number")
+check(early("ghbdtn zzx", "en") == nil, "no stale earlier edit")
+check(early("hello", "en") == nil, "valid source")
+check(AutomaticCorrection.plan(in: "вф ", caret: 3, valid: { $0 == "da" && $1 == "en" }, ignored: { _ in false }) == nil, "preserve short marking")
+check(AutomaticCorrection.continuesTyping(keyCode: 51), "backspace keeps completed word pending")
+check([36, 48, 53, 123, 124].allSatisfy { !AutomaticCorrection.continuesTyping(keyCode: $0) }, "cancel pending on navigation")
+check(AutomaticCorrection.nextRead(afterScheduledTime: 0.1) == 0.008, "late callback still requires a second field read")
+check(AutomaticCorrection.nextRead(afterScheduledTime: -1) == 0.025, "normal field stability check")
+let boundaryDelay = AutomaticCorrection.idleDelay(afterSpace: true, hasBoundary: true) + AutomaticCorrection.settleInterval
+check(boundaryDelay < 0.14 && boundaryDelay > 0.05, "settle space before a quick Return, but allow rapid typing to cancel")
+check(AutomaticCorrection.idleDelay(afterSpace: false, hasBoundary: true) > boundaryDelay, "longer pause for unfinished second word")
+check(AutomaticCorrection.idleDelay(afterSpace: false, hasBoundary: false) >= 0.09, "avoid interrupting rapid input")
+check(!AutomaticCorrection.spaceDelivered(in: "ghbdtn rfr", caret: 10), "stale AX value is not a new space")
+check(!AutomaticCorrection.spaceDelivered(in: "ghbdtn ", caret: 6), "wait for AX caret")
+check(AutomaticCorrection.spaceDelivered(in: "🙂 ghbdtn ", caret: 10), "space delivered at UTF16 caret")
+check(AutomaticCorrection.spaceDelivered(in: "ghbdtn\u{00a0}", caret: 7), "browser nonbreaking space")
+check(!AutomaticCorrection.spaceDelivered(in: "ghbdtn\n", caret: 7), "never follow Return to a new line")
+check(!AutomaticCorrection.spaceDelivered(in: "", caret: 1), "stale AX caret outside field")
+let pendingSentence = AutomaticCorrection.plan(in: "ghbdtn rfr ltkf hello руддщ", caret: 27, typingLanguage: "ru",
+    valid: { contextDictionary[$1]?.contains($0.lowercased()) == true }, ignored: { _ in false })
+check(pendingSentence?.text == "привет как дела hello hello", "pending sentence includes final valid conversion without trailing space")
+check(early("jgz", "en") == "опя", "Russian prefix before first space")
+check(early("hf,", "en") == "раб", "comma on Russian letter key")
+check(early("ljl", "en") == "дод", "Russian verb prefix")
+check(early("Ghb", "en") == "При", "capitalized prefix")
+check(early("руд", "ru") == "hel", "English prefix")
+check(early("jg", "en") == nil && early("JGZ", "en") == nil, "short input and acronyms")
+check(early("jgz", "ru") == nil && early("jgz", "en", ignored: ["опя"]) == nil, "prefix safeguards")
+check(automaticValue("jgz ") == "jgz ", "no prefix-only conversion after space")
+check(AutomaticCorrection.plan(in: "ghb", caret: 3, typingLanguage: "en", protectedPrefix: { "привет".hasPrefix($0) },
+    valid: { _, _ in false }, ignored: { _ in false }) == nil, "longer exception protects unfinished word")
+func deleted(_ expected: String, _ current: String, _ cursor: Int) -> NSRange? {
+    AutomaticCorrection.backspaceRange(expected: expected, edit: NSRange(location: 0, length: 3), caret: expected.utf16.count,
+        current: current, selection: NSRange(location: cursor, length: 0))
+}
+check(deleted("при ", "при", 3)?.length == 3, "undo after deleted space")
+check(deleted("при", "пр", 2)?.length == 2, "undo deleted last letter of prefix")
+check(deleted("при", "др", 2) == nil && deleted("при", "пр", 0) == nil, "wrong value or caret cancels undo")
+check(deleted("при x", "при ", 4) == nil && deleted("при.", "при", 3) == nil, "ordinary backspace outside edit")
 let undoProtected = AutomaticCorrection.plan(in: "ghbdtn rfr ", caret: 11, minimumLocation: 6,
     valid: { contextDictionary[$1]?.contains($0.lowercased()) == true }, ignored: { _ in false })
 check(undoProtected.map { ("ghbdtn rfr " as NSString).replacingCharacters(in: $0.range, with: $0.text) } == "ghbdtn как ", "sentence scan respects the explicitly undone prefix")
@@ -139,6 +196,14 @@ check(!prefs.setMode(.disabled, for: "../invalid/path"), "reject invalid bundle"
 let loaded = CorrectionPreferences(defaults: isolatedDefaults)
 check(loaded.ignores("winston"), "word survives reload")
 check(loaded.mode(for: "com.apple.TextEdit", defaultExclusions: []) == .disabled, "profile survives reload")
+check(loaded.correctWhileTyping, "early mode default")
+loaded.correctWhileTyping = false
+check(!CorrectionPreferences(defaults: isolatedDefaults).correctWhileTyping, "early mode persists")
+check(loaded.addWordList("Voron, Радио  Radar", known: true), "batch dictionary")
+check(loaded.knows("радио", language: "ru") && loaded.knows("Radar", language: "en"), "batch languages")
+check(!loaded.addWordList("Test, 123", known: true) && !loaded.knows("test", language: "en"), "bad list is atomic")
+check(loaded.addWordList("X-10, WiFi", known: false) && loaded.ignores("WiFi") && loaded.ignores("x-10"), "batch exceptions")
+check(!loaded.addWordList(" , ", known: false), "empty batch")
 loaded.removeIgnoredWord("winston")
 check(!loaded.ignores("Winston"), "remove exception")
 _ = loaded.setMode(nil, for: "com.apple.Terminal")
@@ -163,18 +228,39 @@ check(!legacyPreferences.knows("voron", language: "en"), "learned word can be re
 legacyDefaults.removePersistentDomain(forName: legacySuite)
 
 let shortcutPrefs = ShortcutPreferences(defaults: isolatedDefaults)
-check(shortcutPrefs.correction == .doubleShift, "double shift remains default")
-check(!shortcutPrefs.keyboardUndo, "keyboard undo opt in")
-shortcutPrefs.correction = .controlOptionSpace
-shortcutPrefs.keyboardUndo = true
-let loadedShortcuts = ShortcutPreferences(defaults: isolatedDefaults)
-check(loadedShortcuts.correction == .controlOptionSpace, "shortcut persists")
-check(loadedShortcuts.keyboardUndo, "undo shortcut persists")
+check(shortcutPrefs[.correction] == .doubleShift, "double shift remains default")
+check(shortcutPrefs.quickUndo && shortcutPrefs[.undo] == .disabled, "only quick undo enabled by default")
+check(shortcutPrefs[.character] == .chord("⌃⌥", "."), "single character default")
+isolatedDefaults.set("controlOptionSpace", forKey: "correctionShortcut.v1")
+isolatedDefaults.set(true, forKey: "keyboardUndo.v1")
+check(shortcutPrefs[.correction] == .chord("⌃⌥", "Пробел"), "legacy correction preserved")
+check(shortcutPrefs[.undo] == .chord("⌃⌥", "Z"), "legacy undo preserved")
 isolatedDefaults.set("unknownShortcut", forKey: "correctionShortcut.v1")
-check(shortcutPrefs.correction == .doubleShift, "unknown shortcut falls back safely")
-shortcutPrefs.correction = .doubleShift
-shortcutPrefs.keyboardUndo = false
-check(loadedShortcuts.correction == .doubleShift && !loadedShortcuts.keyboardUndo, "shortcut reset survives reload")
+check(shortcutPrefs[.correction] == .doubleShift, "unknown shortcut falls back safely")
+shortcutPrefs[.correction] = .chord("⌃⇧", "G")
+shortcutPrefs[.undo] = .disabled
+shortcutPrefs[.character] = .chord("⌥⇧", "2")
+let loadedShortcuts = ShortcutPreferences(defaults: isolatedDefaults)
+check(loadedShortcuts.quickUndo, "custom actions do not disable quick undo")
+shortcutPrefs.quickUndo = false
+check(!loadedShortcuts.quickUndo, "quick undo opt out persists")
+shortcutPrefs[.undo] = .chord("⌃⌥", "Z")
+check(!loadedShortcuts.quickUndo && loadedShortcuts[.undo] == .chord("⌃⌥", "Z"), "normal undo independent of quick undo")
+shortcutPrefs[.undo] = .disabled
+check(loadedShortcuts[.correction] == .chord("⌃⇧", "G"), "custom correction survives reload")
+check(loadedShortcuts[.undo] == .disabled, "disabled undo survives reload")
+check(loadedShortcuts[.character] == .chord("⌥⇧", "2"), "custom character survives reload")
+shortcutPrefs[.correction] = .disabled
+shortcutPrefs[.correction] = .chord("", "A")
+shortcutPrefs[.correction] = .chord("⌘", "Q")
+shortcutPrefs[.correction] = .chord("⌃⌥", "unknown")
+check(loadedShortcuts[.correction] == .chord("⌃⇧", "G"), "unsafe or invalid bindings rejected")
+for action in ShortcutAction.allCases {
+    shortcutPrefs[action] = action.standard
+    check(loadedShortcuts[action] == action.standard, "reset overrides legacy binding")
+}
+isolatedDefaults.set(Data([0]), forKey: "shortcut.v2.1")
+check(loadedShortcuts[.correction] == .doubleShift, "corrupt preference falls back")
 isolatedDefaults.removePersistentDomain(forName: suiteName)
 
 let testSigner = Curve25519.Signing.PrivateKey()

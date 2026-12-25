@@ -58,6 +58,20 @@ foreach (var (before, after) in new[] {
     ("ghbdtn", "ghbdtn"), ("ghbdtn typing", "привет typing"), ("😀 ghbdtn ", "😀 привет ") })
     Check(Auto(before) == after, "automatic " + before);
 Check(Auto("ghbdtn rfr ", 6) == "ghbdtn как ", "protect undo prefix");
+string? Early(string input, string lang) => AutomaticCorrection.GetPlan(input, input.Length, Valid,
+    typingLanguage: lang, onlyLast: true)?.Text;
+foreach (var (input, expected) in new[] { ("jgz", "опя"), ("Ghb", "При"), ("руд", "hel"), ("hf,", "раб"), ("ljl", "дод") })
+    Check(Early(input, Layout.Language(input)!) == expected, "early prefix " + input);
+foreach (var input in new[] { "hello", "jg", "JGZ", "ghbdtn@site.ru", "ghbdtn123", "mesh wifi", "https://ghbdtn", "GHBDTN" })
+    Check(Early(input, "en") is null, "protected prefix " + input);
+Check(Auto("jgz ") == "jgz " && Early("jgz", "ru") == null, "completed or switched prefix");
+Check(Auto("(ghbdtn) «ghbdtn» ghbdtn: ") == "(привет) «привет» привет: ", "wrappers");
+Check(AutomaticCorrection.GetPlan("ghb", 3, Valid, typingLanguage: "en", protectedPrefix: w => "привет".StartsWith(w)) == null, "protected longer word");
+Check(AutomaticCorrection.BackspaceRange("при ", new(0,3), 4, "при", new(3,0)) == new TextSpan(0,3), "undo space");
+Check(AutomaticCorrection.BackspaceRange("при", new(0,3), 3, "пр", new(2,0)) == new TextSpan(0,2), "undo letter");
+Check(AutomaticCorrection.BackspaceRange("при", new(0,3), 3, "др", new(2,0)) == null, "reject changed text");
+Check(AutomaticCorrection.BackspaceRange("при.", new(0,3), 4, "при", new(3,0)) == null, "delete punctuation normally");
+Check(AutomaticCorrection.SpaceDelivered("abc ", 4) && !AutomaticCorrection.SpaceDelivered("abc ", 3), "space caret");
 var shift = new DoubleShift();
 Check(!shift.Shift(160, true, 0, false), "first down");
 Check(!shift.Shift(160, false, .05, false), "first up");
@@ -68,4 +82,17 @@ shift.Shift(160, true, 1.2, false);
 Check(!shift.Shift(160, false, 1.25, false), "Shift typing is not double Shift");
 shift.Reset(); shift.Shift(160, true, 2, false); shift.Shift(160, false, 2.4, false); shift.Shift(160, true, 2.5, false);
 Check(!shift.Shift(160, false, 2.55, false), "held Shift rejected");
+Check(Shortcut.DoubleShift.Valid(0) && !Shortcut.DoubleShift.Valid(1), "double shift correction only");
+Check(!default(Shortcut).Valid(0) && default(Shortcut).Valid(2), "manual correction stays available");
+Check(!new Shortcut(65, 0).Valid(0) && !new Shortcut(8, 3).Valid(0), "bare keys and delete unavailable");
+Check(Shortcut.Undo.Matches(90, true, true, false, false), "legacy undo");
+Check(!Shortcut.Undo.Matches(90, true, true, true, false), "match exact modifiers");
+Check(!Shortcut.Character.Matches(190, true, true, false, true), "skip Windows chords");
+Check(Shortcut.QuickUndo(true, 8, true, false, false), "shift backspace");
+Check(!Shortcut.QuickUndo(true, 8, false, false, false), "normal backspace deletes");
+Check(!Shortcut.QuickUndo(true, 8, true, true, false), "modified delete ignored");
+Check(!Shortcut.QuickUndo(false, 8, true, false, false), "quick undo opt out");
+Check(!Shortcut.QuickUndo(true, 8, true, false, true), "ignore auto-repeat");
+Check(Shortcut.Chords.All(m => Shortcut.Keys.All(k => new Shortcut(k,m).Valid(0))), "all picker combinations");
+Check(System.Text.Json.JsonSerializer.Deserialize<Shortcut>(System.Text.Json.JsonSerializer.Serialize(Shortcut.Character)) == Shortcut.Character, "shortcut persistence");
 Console.WriteLine($"PASS: {count} portable Windows-core checks");

@@ -10,7 +10,7 @@ async function api(path,body){
  if(!response.ok)throw Error('Не удалось подтвердить доступ. Войдите в сервис заново или повторите позже.');
  return response.json();
 }
-function ready(value){license=value;node('status').textContent='Pro готов. Одна лицензия на два устройства — бесплатно.';node('download-benefit').hidden=false;node('next-step').hidden=false;}
+function ready(value){license=value;node('status').textContent='Лицензия готова. Скачайте файл и откройте его в Shift Switcher.';node('download-benefit').hidden=false;node('next-step').hidden=false;}
 for(const provider of Object.keys(hosts))node(provider).addEventListener('click',async()=>{
  if(!node('accept-benefit').checked){node('status').textContent='Сначала примите условия лицензии и политику данных.';return;}
  node('winston').disabled=node('radar').disabled=true;node('status').textContent='Открываем вход в сервис…';
