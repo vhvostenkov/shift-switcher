@@ -312,9 +312,9 @@ private struct RulesView: View {
                 }
             } else if page == 2 {
                 Toggle("Исправлять до пробела", isOn: $correctWhileTyping).toggleStyle(.switch).tint(accent)
-                Text("Знакомые начала слов распознаются от трёх букв. Для отмены сразу нажмите ⌫.").font(.system(size: 12)).foregroundColor(.secondary)
+                Text("Знакомые начала слов распознаются от трёх букв. Для отмены сразу нажмите ⇧⌫.").font(.system(size: 12)).foregroundColor(.secondary)
                 Toggle("Запускать вместе с Mac", isOn: Binding(get: { model.launchAtLogin }, set: model.setLogin)).toggleStyle(.switch).tint(accent)
-                Text("При входе приложение останется в строке меню.").font(.system(size: 12)).foregroundColor(.secondary)
+                Text("После сбоя приложение перезапустится. После обычного выхода останется закрытым.").font(.system(size: 12)).foregroundColor(.secondary)
                 if model.loginNeedsApproval {
                     Text("Подтвердите автозапуск в настройках macOS → Основные → Объекты входа.").font(.system(size: 12)).foregroundColor(.orange)
                 }

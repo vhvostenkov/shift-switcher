@@ -48,6 +48,7 @@ final class App: NSObject, NSApplicationDelegate {
     var tap: CFMachPort?
     var source: CFRunLoopSource?
     private var tapThread: Thread?
+    private var recovery: Process?
     private var nextMonitorRetry: TimeInterval = 0
     var detector = DoubleShift()
     var autoItem: NSMenuItem!
@@ -148,6 +149,16 @@ final class App: NSObject, NSApplicationDelegate {
         fputs("accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess())\n", stderr)
         connect()
         finishMacUpdate(CommandLine.arguments)
+        if Bundle.main.bundleIdentifier == UpdateRelease.bundleID,
+           !CommandLine.arguments.contains(where: { $0.contains("-acceptance") }) {
+            // A second crash during startup must not start a relaunch loop.
+            let delay: TimeInterval = CommandLine.arguments.contains("--recovered") ? 60 : 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.watchForCrash() }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resumeMonitoring),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resumeMonitoring),
+            name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         if let argument = CommandLine.arguments.first(where: { $0.hasPrefix("--compatibility-acceptance=") }) {
             let target = String(argument.dropFirst("--compatibility-acceptance=".count))
             acceptance = NativeAcceptance(app: self, target: target)
@@ -159,6 +170,24 @@ final class App: NSObject, NSApplicationDelegate {
             showSettings()
         }
     }
+    private func watchForCrash() {
+        guard recovery == nil else { return }
+        let helper = Process()
+        helper.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ShiftRecovery")
+        helper.standardInput = FileHandle.nullDevice
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        do { try helper.run(); recovery = helper }
+        catch { report("Не удалось включить восстановление после сбоя") }
+    }
+
+    @objc private func resumeMonitoring() {
+        detector.reset(); autoGeneration += 1; pendingAutomaticField = nil
+        nextMonitorRetry = 0
+        recoverKeyboardMonitor()
+        updateIndicator()
+    }
+
     @objc func showSettings() {
         if settingsWindow == nil { settingsWindow = SettingsWindow(app: self) }
         settingsWindow?.showWindow(nil)
@@ -197,8 +226,11 @@ final class App: NSObject, NSApplicationDelegate {
             let languages = Unmanaged<CFArray>.fromOpaque(property).takeUnretainedValue() as! [String]
             layout = languages.first?.uppercased() ?? "—"
         }
-        let permitted = AXIsProcessTrusted() && CGPreflightListenEventAccess()
-        let state = keyboardConflict ? "Конфликт: завершите Lang Switcher" : (!permitted ? "Нужны разрешения macOS" : (!monitorActive ? "Подключаю клавиатуру…" : (paused ? "Пауза" : (automatic ? "Автоисправление включено" : (license.hasPro ? "Ручное исправление" : "Free · ручное исправление")))))
+        let access = AXIsProcessTrusted(), keyboard = CGPreflightListenEventAccess()
+        let permitted = access && keyboard
+        let missing = !access && !keyboard ? "Нужны оба разрешения macOS" :
+            (!access ? "Нужен Универсальный доступ" : "Нужен Мониторинг ввода")
+        let state = keyboardConflict ? "Конфликт: завершите Lang Switcher" : (!permitted ? missing : (!monitorActive ? "Подключаю клавиатуру…" : (paused ? "Пауза" : (automatic ? "Автоисправление включено" : (license.hasPro ? "Ручное исправление" : "Free · ручное исправление")))))
         autoItem?.state = automatic ? .on : .off
         autoItem?.isEnabled = license.hasPro
         status.button?.title = "⇧⇧ \(layout)"
@@ -313,7 +345,7 @@ final class App: NSObject, NSApplicationDelegate {
                 pendingAutomaticField = nil; return
             }
             let generation = autoGeneration
-            if code == 51, !event.flags.contains(.maskShift), event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+            if code == 51, event.flags.contains(.maskShift), event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
                time <= backspaceUntil, let edit = lastEdit, lastEditGeneration == generation - 1 {
                 pendingAutomaticField = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
@@ -490,7 +522,7 @@ final class App: NSObject, NSApplicationDelegate {
             report("Текст исправлен, но macOS не переключила раскладку", failure: true); return
         }
         if automatic { automaticDiagnostic = "corrected" }
-        report(automatic ? "Автоматически исправлено · отменить ⌫ или ⇧⇧" : "Раскладка исправлена · повторите \(shortcutPreferences.correction.title) для обратной замены")
+        report(automatic ? "Автоматически исправлено · отменить ⇧⌫ или ⇧⇧" : "Раскладка исправлена · повторите \(shortcutPreferences.correction.title) для обратной замены")
     }
     private func sameField(_ field: Field) -> Field? {
         guard let current = self.field(), current.pid == field.pid, CFEqual(current.element, field.element) else { return nil }
@@ -644,7 +676,7 @@ final class App: NSObject, NSApplicationDelegate {
     @objc func help() {
         let alert = NSAlert()
         alert.messageText = "Shift Switcher"
-        alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. После первых трёх букв она распознаёт знакомые начала слов. Сразу после автозамены нажмите Delete (⌫), чтобы вернуть исходный текст и раскладку. Этот режим можно выключить в «Личные правила → Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
+        alert.informativeText = "Выделите текст и используйте \(shortcutPreferences.correction.title). Без выделения исправится последнее слово перед курсором. Повторное сочетание возвращает раскладку. Настройка клавиш — в «Личные правила → Клавиши».\n\nПосле пробела автоматика проверяет до 12 слов текущей строки. После первых трёх букв она распознаёт знакомые начала слов. Сразу после автозамены нажмите Shift + Delete (⇧⌫), чтобы вернуть исходный текст и раскладку. Этот режим можно выключить в «Личные правила → Поведение». Соседние слова помогают различить одиночные буквы RU/EN. Правильные слова, адреса и числа сохраняются. Анализ локальный, по словарям macOS, без облачного ИИ. Для терминалов, редакторов кода и менеджеров паролей она по умолчанию отключена.\n\nНужны разрешения «Универсальный доступ» и «Мониторинг ввода». Подключение клавиатуры восстанавливается автоматически.\n\nТекст обрабатывается в памяти, не отправляется в сеть и не записывается в файлы. Поля без поддержки Accessibility пропускаются. Используйте один переключатель раскладки одновременно."
         alert.runModal()
     }
     @MainActor @objc func restartForUpdate() { updater.restartWithUpdate() }

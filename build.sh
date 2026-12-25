@@ -17,7 +17,9 @@ cp Info.plist "$app/Contents/Info.plist"
 if [ "${CANDIDATE_BUILD:-0}" = "1" ]; then
   /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.viktor.ShiftSwitcher.Candidate' "$app/Contents/Info.plist"
 fi
-mkdir -p "$app/Contents/Resources"
+mkdir -p "$app/Contents/Resources" "$app/Contents/Helpers"
+clang -Wall -Wextra -Werror -O2 -target arm64-apple-macos13.0 Sources/Recovery.c -o "$app/Contents/Helpers/ShiftRecovery"
+codesign --force --sign - "$app/Contents/Helpers/ShiftRecovery"
 cp Assets/license-public-keys.json "$app/Contents/Resources/license-public-keys.json"
 cp Assets/typing-words.txt "$app/Contents/Resources/typing-words.txt"
 cp Assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
