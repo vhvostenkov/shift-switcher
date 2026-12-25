@@ -5,6 +5,7 @@ import hashlib
 import plistlib
 import zipfile
 from pathlib import Path
+from mac_identity import verify_mac
 
 root = Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser()
@@ -13,6 +14,7 @@ args = parser.parse_args()
 app = args.app.resolve()
 with (app / 'Contents/Info.plist').open('rb') as stream:
     version = plistlib.load(stream)['CFBundleShortVersionString']
+verify_mac(app, version)
 output = root / 'release'
 output.mkdir(exist_ok=True)
 archive = output / f'Shift-Switcher-{version}-macOS-arm64.zip'

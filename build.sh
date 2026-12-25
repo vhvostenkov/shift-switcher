@@ -30,6 +30,8 @@ if [[ -n "${SHIFT_MAC_CODE_IDENTITY_SHA:-}" || -n "${SHIFT_MAC_CODE_KEYCHAIN:-}"
   fi
   bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
   codesign --force --sign "$SHIFT_MAC_CODE_IDENTITY_SHA" --keychain "$SHIFT_MAC_CODE_KEYCHAIN" \
+    --timestamp=none --identifier "$bundle_id.Recovery" "$app/Contents/Helpers/ShiftRecovery"
+  codesign --force --sign "$SHIFT_MAC_CODE_IDENTITY_SHA" --keychain "$SHIFT_MAC_CODE_KEYCHAIN" \
     --timestamp=none --requirements "=designated => identifier \"$bundle_id\" and certificate leaf = H\"$SHIFT_MAC_CODE_IDENTITY_SHA\"" "$app"
 else
   codesign --force --sign - "$app"
